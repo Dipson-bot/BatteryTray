@@ -44,7 +44,7 @@ Hover a device on the taskbar for a quick card:
 ### Windows: taskbar strip or tray icons
 
 - **Taskbar strip** (default): every device as an icon and percentage next to the clock. **Drag** a device left or right to reorder; the order is remembered.
-- **Notification-area icons:** right-click → **Show as notification-area icons**. Each device gets its own tray icon, which Windows lets you drag onto the taskbar or into the hidden-icons area (the ^ arrow). Hover an icon for the same card.
+- **Notification-area icons:** right-click → **Show as notification-area icons** (or the switch in the window). Each device gets its own tray icon. New icons start in the hidden-icons area (the ^ arrow); **drag** one onto the taskbar to keep it visible, or back to hide it. Windows remembers each device's place, also after the device sleeps, reconnects or BatteryTray restarts. Hover an icon for its card, click it for the window.
 - **Click** a device to open the window on it; **right-click** for each device's status, **Open BatteryTray**, **Start with Windows**, Refresh, and Exit.
 
 ## Supported devices
