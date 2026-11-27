@@ -1,26 +1,29 @@
 BatteryTray for macOS and Linux
 ===============================
 
-Mouse battery in the menu bar (macOS) or system tray (Linux), for a mouse on the HS6219
-2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiver") or the same mouse over
-Bluetooth ("BT Mouse"). Same readings, history and learning as the Windows version.
+Battery levels of your wireless devices in the menu bar (macOS) or system tray
+(Linux): every battery-powered peripheral the system knows (Linux: everything UPower
+lists, including many wireless receivers; macOS: every Bluetooth device with a battery
+level) and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027). Same readings,
+history and learning as the Windows version.
 
-The icon shows the level (F = full, grey = asleep, red = 15% or less). Click it for:
-  - status (2.4 GHz / Bluetooth, charging, asleep)
-  - about N h of use left (~days at your usual pace)
-  - full charge = M h of use
-  - the last measured full charge (100% down to the next charge: days, hours of use)
+The icon shows the LOWEST level of all devices (F = full, grey = asleep, red = 15% or
+less, blue = charging). Click it for every device:
+  - level and state
+  - time left (hours of use, ~days at your usual pace)
+  - how long a full charge lasts
+  - the last measured full charge
   - Refresh, Quit
 It learns from use: each discharge refines "% per hour of use", averaged over all of
-them (7 days of history). Charge to 100% and use it normally; it gets better each cycle.
-There is no hover card or chart here: tray menus can only show text.
+them (7 days of history per device). There is no hover card or chart here: tray menus
+can only show text.
 
 Linux (Ubuntu, Linux Mint, Fedora; other apt/dnf distros)
   1. Unzip, open a terminal in the folder, run:   bash install-linux.sh
      It asks for your password once to install: python3-venv, PyGObject, the
-     AppIndicator library, upower, and a udev rule so you can read the receiver
-     without root (/etc/udev/rules.d/70-batterytray.rules).
-  2. Unplug and replug the receiver once.
+     AppIndicator library, upower, and a udev rule so you can read the 2.4 GHz
+     receiver without root (/etc/udev/rules.d/70-batterytray.rules).
+  2. Unplug and replug the receiver once (if you use one).
   3. Fedora (GNOME): open Extensions and turn on "AppIndicator and KStatusNotifierItem
      Support", then log out and in. Ubuntu shows tray icons already; Mint (Cinnamon) too.
   Starts at sign-in (~/.config/autostart/batterytray.desktop).
@@ -35,9 +38,10 @@ macOS
   Uninstall: bash install-macos.sh --uninstall
 
 Check / troubleshoot
-  .../venv/bin/python batterytray.py --once   one reading from receiver and Bluetooth
+  .../venv/bin/python batterytray.py --once   one reading of every device
   .../venv/bin/python batterytray.py --test   self-test
-  Bluetooth name differs from "BT Mouse"? Set BATTERYTRAY_BT_NAME to it.
-  History: ~/.local/share/batterytray/history.csv (Linux),
-           ~/Library/Application Support/BatteryTray/history.csv (macOS).
-  The file format matches the Windows version's, so a history file can be copied across.
+  The receiver's mouse has another Bluetooth name than "BT Mouse"? Set
+  BATTERYTRAY_BT_NAME to it.
+  History: ~/.local/share/batterytray/ (Linux),
+           ~/Library/Application Support/BatteryTray/ (macOS).
+  The file format matches the Windows version's, so history files can be copied across.

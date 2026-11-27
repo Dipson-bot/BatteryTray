@@ -1,16 +1,20 @@
 BatteryTray for Windows 10/11 (x64)
 ===================================
 
-Shows the battery of a wireless mouse on its 2.4 GHz receiver (HS6219, USB 32C2:0027,
-"2.4G Wireless Receiver"), or of the same mouse over Bluetooth ("BT Mouse"), as
-"<mouse> 80%" on the taskbar next to the clock.
+Battery levels of your wireless devices next to the taskbar clock: every connected
+Bluetooth device that reports a battery (keyboards, mice, headphones, controllers...)
+and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiver").
 
-  Hover        card with level, time left, how long a full charge lasts, and a chart
-               of the last 12 hours plus a 12-hour forecast
-  Right-click  status, the last measured full charge, Refresh, Exit
+  Hover        a device's card: level, time left, how long a full charge lasts,
+               12-hour history with a 12-hour forecast, last full charge
+  Drag         a device left or right to reorder (remembered)
+  Right-click  each device's status, "Show as notification-area icons", Refresh, Exit
+
+  Notification-area icons: one tray icon per device, which you can drag onto the
+  taskbar or into the hidden-icons area (the ^ arrow). Turn off the same way.
 
 Install
-  1. Unzip this folder somewhere permanent, e.g. C:\Tools\BatteryTray
+  1. Unzip this folder somewhere permanent, e.g. %LOCALAPPDATA%\Programs\BatteryTray
   2. Double-click BatteryTray.exe. If Windows says "Windows protected your PC"
      (the app is not signed), click More info > Run anyway.
   3. Start it with Windows: press Win+R, type shell:startup, press Enter, and put a
@@ -18,20 +22,21 @@ Install
   No .NET install needed: it is included.
 
 Uninstall
-  Right-click the reading > Exit, delete the folder and the shortcut in shell:startup.
-  Optional: delete %LOCALAPPDATA%\BatteryTray (battery history).
+  Right-click the strip > Exit, delete the folder and the shortcut in shell:startup.
+  Optional: delete %LOCALAPPDATA%\BatteryTray (history and settings).
 
 How the estimates work
-  Every 20 s it reads the level and whether the mouse is awake (in use). Each reading
-  is saved with the time and the minutes of use since the last one (7 days kept, in
-  %LOCALAPPDATA%\BatteryTray\history.csv). Every discharge, from a charge down to the
-  next charge, teaches it "% per hour of use" and "% per clock hour", averaged over
-  all of them, so it gets more accurate with each cycle. Small upticks from reading
-  noise are ignored, and mice that report in steps (100, 80, 60...) are measured up
-  to the moment a level was reached. Estimates start once the battery has dropped
-  for at least 30 minutes. On Bluetooth, "connected" counts as use.
+  Every 20 s it reads each device's level and whether it is in use (awake on the
+  receiver, connected over Bluetooth). Readings are saved per device with the time
+  and the minutes of use since the last one (7 days kept, %LOCALAPPDATA%\BatteryTray).
+  Every discharge, from a charge to the next, teaches it "% per hour of use" and
+  "% per clock hour", averaged over all of them, so it gets better each cycle.
+  Small upticks from reading noise are ignored, and devices that report in steps
+  (100, 80, 60...) are measured up to the moment a level was reached. Estimates
+  start once the battery has dropped for at least 30 minutes.
 
 Troubleshooting
-  Nothing on the taskbar: the receiver is not plugged in, or the mouse has not been
-  seen yet (move it). Errors, if any: %TEMP%\BatteryTray-errors.log
+  A device is missing: it must be connected and show a battery in Settings >
+  Bluetooth & devices. Errors, if any: %TEMP%\BatteryTray-errors.log
   Self-test: BatteryTray.exe --test writes selftest.txt next to the exe.
+  Pictures: BatteryTray.exe --snapshot <folder> saves the strip and every card.

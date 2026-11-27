@@ -1,19 +1,42 @@
 # BatteryTray
 
-See the battery level of your wireless mouse at a glance: on the **Windows** taskbar, in the **macOS** menu bar, or in the **Linux** system tray. It works with the mouse on its **2.4 GHz USB receiver** and over **Bluetooth**, and it learns how long your battery really lasts from the way you use it.
+See the battery level of your wireless devices at a glance, including mice, keyboards, headphones and controllers: on the **Windows** taskbar, in the **macOS** menu bar, or in the **Linux** system tray. It learns how long each battery really lasts from the way you use it.
+
+![BatteryTray on the Windows 11 taskbar: mouse 80%, keyboard 83%, next to the clock](docs/taskbar.png)
+
+Hover a device for its card:
+
+| Dark | Light |
+|---|---|
+| ![Mouse card, dark](docs/card-mouse-dark.png) | ![Keyboard card, light](docs/card-keyboard-light.png) |
+
+*Screenshots taken from the app on Windows 11. A new device shows "Learning…" until its battery has dropped for a while; then the tiles show time left and how long a full charge lasts.*
+
+## Features
 
 | | Windows 10/11 | macOS | Linux (Ubuntu, Mint, Fedora…) |
 |---|---|---|---|
-| Where it shows | Taskbar, next to the clock | Menu bar | System tray |
+| Where it shows | Taskbar next to the clock, or notification-area icons | Menu bar | System tray |
+| Every connected battery device | ✓ | ✓ | ✓ |
 | Level, charging, asleep | ✓ | ✓ | ✓ |
-| Time left and full-charge estimate | ✓ (hover card) | ✓ (menu) | ✓ (menu) |
+| Time left and full-charge estimate, learned from use | ✓ (card) | ✓ (menu) | ✓ (menu) |
 | 12 h history chart and forecast | ✓ | – | – |
+| Drag devices into your own order | ✓ | – | – |
 | Starts at sign-in | ✓ (shortcut) | ✓ (installer) | ✓ (installer) |
+
+### Windows: taskbar strip or tray icons
+
+- **Taskbar strip** (default): every device as an icon and percentage next to the clock. **Drag** a device left or right to reorder; the order is remembered.
+- **Notification-area icons:** right-click → **Show as notification-area icons**. Each device gets its own tray icon, which Windows lets you drag onto the taskbar or into the hidden-icons area (the ^ arrow). Hover an icon for the same card.
+- **Right-click** for each device's status and last full charge, Refresh, and Exit.
 
 ## Supported devices
 
-- Mice on the **HS6219 2.4 GHz receiver**: USB ID `32C2:0027`, listed by the system as "2.4G Wireless Receiver".
-- The same mouse in **Bluetooth** mode (named "BT Mouse"; you can set another name, see below).
+- **Bluetooth devices that report a battery level**: keyboards, mice, headphones and earbuds, controllers, pens, speakers. On Windows this is the same level Windows shows in *Settings → Bluetooth & devices*; on Linux, everything UPower lists; on macOS, every Bluetooth device with a battery level.
+- **Wireless receivers on Linux** that the kernel already supports (for example many Logitech receivers) appear through UPower as well.
+- **The HS6219 2.4 GHz receiver** (USB ID `32C2:0027`, listed as "2.4G Wireless Receiver") is read directly on all three systems. When its mouse switches to Bluetooth ("BT Mouse"), it stays one device with one history.
+
+Other 2.4 GHz receivers each speak their own protocol. They show up when the system itself reports their battery (as on Linux above), but not otherwise.
 
 Not sure which receiver you have?
 - **Windows:** Device Manager → *Human Interface Devices* → *USB Input Device* → Properties → Details → *Hardware Ids* shows `VID_32C2&PID_0027`.
@@ -31,11 +54,9 @@ Get the latest files from the [**Releases**](../../releases/latest) page:
 
 ### Windows
 
-1. Unzip `BatteryTray-Windows-x64.zip` to a folder you will keep, for example `C:\Tools\BatteryTray`.
+1. Unzip `BatteryTray-Windows-x64.zip` to a folder you will keep, for example `%LOCALAPPDATA%\Programs\BatteryTray`.
 2. Double-click `BatteryTray.exe`. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (the app is not code-signed).
 3. To start it with Windows: press **Win + R**, type `shell:startup`, press Enter, and put a shortcut to `BatteryTray.exe` in that folder.
-
-The reading appears next to the clock. **Hover** it for details; **right-click** it for the last full charge, Refresh and Exit.
 
 ### Linux (Ubuntu, Linux Mint, Fedora and other apt/dnf distributions)
 
@@ -43,8 +64,8 @@ The reading appears next to the clock. **Hover** it for details; **right-click**
    ```bash
    bash install-linux.sh
    ```
-   It asks for your password once. It installs Python's venv, PyGObject, the AppIndicator library and `upower`, and adds a small udev rule so you can read the receiver without root.
-2. Unplug and replug the receiver once.
+   It asks for your password once. It installs Python's venv, PyGObject, the AppIndicator library and `upower`, and adds a small udev rule so you can read the 2.4 GHz receiver without root.
+2. Unplug and replug the receiver once (if you use one).
 3. **Fedora (GNOME):** open the *Extensions* app and turn on **AppIndicator and KStatusNotifierItem Support**, then log out and back in. Ubuntu and Mint show tray icons already.
 
 ### macOS
@@ -56,41 +77,43 @@ The reading appears next to the clock. **Hover** it for details; **right-click**
    If Python 3 is missing, macOS offers to install the Command Line Tools; accept, then run the command again.
 2. If macOS asks to allow **Input Monitoring** for Python, allow it in *System Settings → Privacy & Security*, then choose **Refresh** in the menu.
 
+On macOS and Linux the icon shows the **lowest** battery of all your devices (the one to charge first); click it for every device's level and estimates.
+
 ## How the estimates work
 
-- Every 20 seconds BatteryTray reads the battery level and whether the mouse is awake (in use).
-- Each reading is saved with the time and how many minutes the mouse was used since the previous one. The last 7 days are kept on your computer.
-- Every discharge, from a charge down to the next charge, teaches it two rates: **% per hour of use** and **% per clock hour**. Both are averaged over all discharges, so the estimate improves with every cycle.
-- It then shows **about N hours of use left (~days at your usual pace)**, **how long a full charge lasts**, and the **last full charge as measured** (for example "100% → 12% in 6.5 days, 31 h of use").
+- Every 20 seconds BatteryTray reads each device's level and whether it is in use (awake on the 2.4 GHz receiver, connected over Bluetooth).
+- Each reading is saved with the time and the minutes of use since the previous one; the last 7 days are kept, per device, on your computer.
+- Every discharge, from a charge down to the next charge, teaches it two rates per device: **% per hour of use** and **% per clock hour**. Both are averaged over all discharges, so the estimate improves with every cycle.
+- The card shows **time left** (hours of use, and the calendar time at your usual pace), **how long a full charge lasts**, and the **last full charge as measured** (for example "100% → 12% in 6.5 days, 31 h of use").
 - It copes with imperfect batteries:
   - small upticks caused by reading noise are ignored, and only a real charge starts a new cycle;
-  - mice that report in steps (100, 80, 60…) are measured up to the moment each level was reached, so a level that "sticks" for days does not distort the estimate.
-- Estimates appear once the battery has dropped for at least 30 minutes. For the best numbers, charge to 100% and use the mouse normally.
+  - devices that report in steps (100, 80, 60…) are measured up to the moment each level was reached, so a level that "sticks" for days does not distort the estimate.
+- Estimates appear once a battery has dropped for at least 30 minutes. For the best numbers, charge to 100% and use the device normally.
 
-The percentage itself comes from the mouse. Many mice estimate it from the battery voltage, so it may stay high for a long time and then fall faster near the end. BatteryTray shows what the mouse reports and learns from how it changes.
+The percentage itself comes from the device. Many devices estimate it from the battery voltage, so it may stay high for a long time and then fall faster near the end. BatteryTray shows what the device reports and learns from how it changes.
 
 ## Privacy
 
-BatteryTray works entirely offline. It never connects to the internet, and its history stays in a small file on your computer:
+BatteryTray works entirely offline. It never connects to the internet, and its history stays in small files on your computer:
 
-- Windows: `%LOCALAPPDATA%\BatteryTray\history.csv`
-- macOS: `~/Library/Application Support/BatteryTray/history.csv`
-- Linux: `~/.local/share/batterytray/history.csv`
+- Windows: `%LOCALAPPDATA%\BatteryTray\`
+- macOS: `~/Library/Application Support/BatteryTray/`
+- Linux: `~/.local/share/batterytray/`
 
 ## Troubleshooting
 
 | Problem | What to do |
 |---|---|
-| Nothing appears | Make sure the receiver is plugged in and move the mouse once. |
-| Shows "--" or a grey number | The mouse is asleep. Move it; the reading refreshes within 20 seconds. |
+| A device is missing | It must be connected and report a battery level. On Windows, check that *Settings → Bluetooth & devices* shows a battery for it. |
+| Shows a grey number | The device is asleep. Use it; the reading refreshes within 20 seconds. |
 | Linux: "Receiver found but not readable" | Run `bash install-linux.sh` again, then unplug and replug the receiver. |
 | Linux (GNOME): no icon | Turn on the AppIndicator extension (see Install). |
-| Bluetooth name is not "BT Mouse" | Set the environment variable `BATTERYTRAY_BT_NAME` to your mouse's Bluetooth name (macOS/Linux). |
-| Check a reading (macOS/Linux) | `~/.local/share/batterytray/venv/bin/python ~/.local/share/batterytray/batterytray.py --once` (macOS: same under `~/Library/Application Support/BatteryTray`) |
+| The receiver's mouse has another Bluetooth name than "BT Mouse" | Set the environment variable `BATTERYTRAY_BT_NAME` to that name (macOS/Linux). |
+| Check the readings (macOS/Linux) | `~/.local/share/batterytray/venv/bin/python ~/.local/share/batterytray/batterytray.py --once` (macOS: the same under `~/Library/Application Support/BatteryTray`) |
 
 ## Uninstall
 
-- **Windows:** right-click the reading → Exit, then delete the folder and the shortcut in `shell:startup`.
+- **Windows:** right-click the strip → Exit, then delete the folder and the shortcut in `shell:startup`.
 - **Linux:** `bash install-linux.sh --uninstall`
 - **macOS:** `bash install-macos.sh --uninstall`
 
@@ -103,7 +126,7 @@ Your battery history is kept unless you delete the folder listed under Privacy.
   cd windows
   dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ..\dist\BatteryTray
   ```
-  `BatteryTray.exe --test` runs the self-test.
+  `BatteryTray.exe --test` runs the self-test; `BatteryTray.exe --snapshot <folder>` saves the strip and each device's card as PNG images.
 - **macOS / Linux:** `mac-linux/batterytray.py` is a single Python 3 file (needs `hidapi`, `pystray`, `pillow`). `python3 batterytray.py --test` runs the self-test.
 
 ## License

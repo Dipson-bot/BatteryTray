@@ -1,124 +1,174 @@
-// Taskbar strip "<mouse glyph> 80%" for a mouse on its HS6219 2.4 GHz receiver (32C2:0027), in the Windows 11
-// taskbar style (Segoe Fluent Icons + Segoe UI Variable Text), placed left of the notification area as a child
-// window of the taskbar, so other taskbar widgets make room for it.
-// Receiver protocol: vendor collection FF0F:0001, output report 0E 20 (16 bytes) -> input 0E 20 ... (32 bytes),
-// b[8] & 0x7F = mouse battery %, b[8] bit 7 = charging, b[9] bit 7 = mouse online. Checked on real hardware.
+// BatteryTray for Windows: battery levels of wireless devices next to the taskbar clock. The mouse on its HS6219
+// 2.4 GHz receiver (32C2:0027) is read through the receiver; every connected Bluetooth device that reports a
+// battery (keyboards, mice, headphones, controllers...) is read from Windows. Each device learns its own battery
+// life from use. Shown as a taskbar strip (drag to reorder) or as notification-area icons (right-click to switch).
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
-using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
-using Windows.Devices.Enumeration;
-using Windows.Devices.HumanInterfaceDevice;
 
 static class Program
 {
-    const string BtMouseName = "BT Mouse";
-    const string BattKey = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"; // battery % Windows shows in Settings
-    const string ConnKey = "{83DA6326-97A6-4088-9453-A1923F573B29} 15"; // device connected
+    const string BtMouseName = "BT Mouse"; // the same mouse over Bluetooth: one device with the 2.4 GHz one
 
+    static readonly Dictionary<string, Device> devices = new();
     static Strip strip = null!;
-    internal static int? lastPct;
-    internal static bool Charging, Asleep;
-    internal static string Via = "";
-    static string status = "Mouse: not seen yet";
+    static TrayIcons? tray;
+    static Card card = null!;
+    static ContextMenuStrip menu = null!;
     static DateTime lastPoll = DateTime.UtcNow;
 
     [STAThread]
     static void Main(string[] args)
     {
         if (args.Contains("--test")) { SelfTest(); return; }
+        if (args.Length >= 2 && args[0] == "--snapshot") { Snapshot(args[1]); return; }
         using var single = new Mutex(true, "BatteryTray.Strip", out bool first);
         if (!first) return;
         ApplicationConfiguration.Initialize();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => // log instead of a crash dialog behind the taskbar
             File.AppendAllText(Path.Combine(Path.GetTempPath(), "BatteryTray-errors.log"), $"{DateTime.Now}: {e.Exception}\n");
-        strip = new Strip();
+        Settings.Load();
+        card = new Card();
+        menu = BuildMenu();
+        strip = new Strip(card, menu);
+        if (Settings.TrayIcons) tray = new TrayIcons(card, menu);
         var place = new System.Windows.Forms.Timer { Interval = 1000 }; // follows taskbar/explorer restarts
-        place.Tick += (_, _) => strip.Place();
+        place.Tick += (_, _) => { if (tray == null) strip.Place(); };
         place.Start();
-        var hover = new System.Windows.Forms.Timer { Interval = 50 }; // the taskbar does not pass mouse moves on
-        hover.Tick += (_, _) => strip.CheckHover();
+        var hover = new System.Windows.Forms.Timer { Interval = 50 };
+        hover.Tick += (_, _) => { if (tray == null) strip.CheckHover(); };
         hover.Start();
         var poll = new System.Windows.Forms.Timer { Interval = 20_000 }; // quick enough to follow a 2.4 GHz / Bluetooth switch
         poll.Tick += async (_, _) => await Update();
         poll.Start();
         _ = Update();
         Application.Run();
+        tray?.Dispose();
+    }
+
+    static ContextMenuStrip BuildMenu()
+    {
+        var m = new ContextMenuStrip();
+        m.Opening += (_, _) =>
+        {
+            card.Hide();
+            m.Items.Clear();
+            var list = Settings.Sort(devices.Values);
+            foreach (var d in list)
+            {
+                m.Items.Add(new ToolStripMenuItem($"{d.Name}: {d.Pct}%{(d.Charging ? ", charging" : d.Asleep ? ", asleep" : "")} ({d.Via})") { Enabled = false });
+                m.Items.Add(new ToolStripMenuItem("      " + Card.LastCycleText(d)) { Enabled = false });
+            }
+            if (list.Count == 0) m.Items.Add(new ToolStripMenuItem("No battery devices connected") { Enabled = false });
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(new ToolStripMenuItem("Show as notification-area icons", null, (_, _) => SetTrayMode(!Settings.TrayIcons)) { Checked = Settings.TrayIcons });
+            if (tray == null && list.Count > 1) m.Items.Add(new ToolStripMenuItem("Tip: drag a device to move it") { Enabled = false });
+            m.Items.Add("Refresh", null, async (_, _) => await Update());
+            m.Items.Add("Exit", null, (_, _) => { strip.Remove(); tray?.Dispose(); Application.Exit(); });
+        };
+        return m;
+    }
+
+    static void SetTrayMode(bool on)
+    {
+        Settings.TrayIcons = on;
+        Settings.Save();
+        card.Hide();
+        if (on) { strip.Remove(); tray = new TrayIcons(card, menu); }
+        else { tray?.Dispose(); tray = null; }
+        Show();
+    }
+
+    static void Show()
+    {
+        var list = Settings.Sort(devices.Values);
+        if (tray != null) tray.Show(list); else strip.Show(list);
     }
 
     internal static async Task Update()
     {
-        var (pct, online, charging) = await Task.Run(QueryDongle);
-        // seconds since the last poll count as use while the mouse is awake (capped: sleep/hibernate gaps are not use)
+        var dongle = await Task.Run(Readers.Dongle);
+        var bt = await Readers.Bluetooth();
+        // seconds since the last poll count as use while a device is awake/connected (capped: sleep gaps are not use)
         var nowUtc = DateTime.UtcNow;
         int since = (int)Math.Min(60, (nowUtc - lastPoll).TotalSeconds);
         lastPoll = nowUtc;
-        if (online) { History.AddActive(since); Set(pct, charging, "2.4 GHz receiver"); return; }
-        var bt = await BtMouse();
-        if (bt is int b) { History.AddActive(since); Set(b, false, "Bluetooth"); return; } // shortcut: connected counts as in use
-        if (lastPct == null && pct > 0) { lastPct = pct; Via = "2.4 GHz receiver"; } // asleep at start: the dongle keeps the last level
-        if (lastPct is int l) { Asleep = true; status = $"Mouse asleep, last {l}%"; strip.Show(l, Charging, true); }
+        Apply(dongle, bt, since, record: true);
+        Show();
     }
 
-    static void Set(int pct, bool charging, string via)
+    // Folds one round of readings into the device list.
+    static void Apply((int pct, bool online, bool charging)? dongle, List<Readers.Bt> bt, int since, bool record)
     {
-        lastPct = pct; Charging = charging; Asleep = false; Via = via;
-        status = $"Mouse ({via}): {pct}%{(charging ? ", charging" : "")}";
-        History.Record(pct, charging);
-        // a companion taskbar battery widget, when running, already lists Bluetooth devices: hide ours then,
-        // or the mouse appears twice
-        strip.Hidden = via == "Bluetooth" && Companion.Running;
-        strip.Show(pct, charging, false);
-    }
-
-    internal static string Status => status;
-
-    static async Task<int?> BtMouse()
-    {
-        var all = await DeviceInformation.FindAllAsync("System.Devices.DeviceInstanceId:~<\"BTHLE\\DEV_\"",
-            new[] { BattKey, ConnKey }, DeviceInformationKind.Device);
-        foreach (var d in all)
-            if (d.Name == BtMouseName && d.Properties.TryGetValue(BattKey, out var p) && p is byte pct
-                && d.Properties.TryGetValue(ConnKey, out var c) && c is true)
-                return pct;
-        return null;
-    }
-
-    static (int pct, bool online, bool charging) QueryDongle()
-    {
-        try
+        var seen = new HashSet<string>();
+        var btMouse = bt.FirstOrDefault(b => b.Name == BtMouseName);
+        if (dongle is { online: true } dg) Set("mouse", "Mouse", Kind.Mouse, "2.4 GHz", dg.pct, dg.charging, since, record, seen);
+        else if (btMouse != null) Set("mouse", "Mouse", Kind.Mouse, "Bluetooth", btMouse.Pct, false, since, record, seen);
+        else if (dongle is { } asleep && (devices.ContainsKey("mouse") || asleep.pct > 0))
         {
-            var sel = HidDevice.GetDeviceSelector(0xFF0F, 0x0001, 0x32C2, 0x0027);
-            var dev = DeviceInformation.FindAllAsync(sel).AsTask().Result.FirstOrDefault();
-            if (dev == null) return (0, false, false);
-            using var h = Native.CreateFile(dev.Id, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
-            if (h.IsInvalid) return (0, false, false);
-            using var fs = new FileStream(h, FileAccess.ReadWrite, 32, true);
-            var tx = new byte[16]; tx[0] = 0x0E; tx[1] = 0x20;
-            // WriteFile got no reply in testing; the SET_REPORT path (HidD_SetOutputReport) does.
-            if (!Native.HidD_SetOutputReport(h, tx, tx.Length)) return (0, false, false);
-            for (int i = 0; i < 5; i++)
-            {
-                var rx = new byte[32];
-                var t = fs.ReadAsync(rx, 0, 32);
-                if (!t.Wait(1000)) break;
-                if (t.Result == 32 && rx[0] == 0x0E && rx[1] == 0x20) return Parse(rx);
-            }
+            // receiver plugged in, mouse asleep: keep the last level (the receiver remembers it at start)
+            var m = Get("mouse", "Mouse", Kind.Mouse);
+            if (m.Pct == 0) { m.Pct = asleep.pct; m.Via = "2.4 GHz"; }
+            m.Asleep = true;
+            seen.Add("mouse");
         }
-        catch { } // dongle unplugged mid-query: treat as offline
-        return (0, false, false);
+        foreach (var b in bt.Where(b => b != btMouse))
+        {
+            var name = Device.CleanName(b.Name);
+            Set("bt-" + b.Address, name, Device.Guess(name, b.HandsFree), "Bluetooth", b.Pct, false, since, record, seen); // shortcut: connected counts as in use
+        }
+        foreach (var gone in devices.Keys.Except(seen).ToList()) devices.Remove(gone); // disconnected: off the taskbar
     }
 
-    static (int pct, bool online, bool charging) Parse(byte[] b) => (b[8] & 0x7F, (b[9] & 0x80) != 0, (b[8] & 0x80) != 0);
+    static Device Get(string key, string name, Kind kind)
+    {
+        if (!devices.TryGetValue(key, out var d)) devices[key] = d = new Device { Key = key, Hist = new History(key), Name = name, Kind = kind };
+        return d;
+    }
+
+    static void Set(string key, string name, Kind kind, string via, int pct, bool charging, int since, bool record, HashSet<string> seen)
+    {
+        var d = Get(key, name, kind);
+        d.Name = name; d.Kind = kind; d.Via = via; d.Pct = pct; d.Charging = charging; d.Asleep = false;
+        if (record) { d.Hist.AddActive(since); d.Hist.Record(pct, charging); }
+        seen.Add(key);
+    }
+
+    // --snapshot <folder>: reads the devices once (nothing recorded) and saves the strip and each card as PNGs at
+    // 2x for the README, in dark and light.
+    static void Snapshot(string dir)
+    {
+        ApplicationConfiguration.Initialize();
+        Directory.CreateDirectory(dir);
+        Apply(Readers.Dongle(), Readers.Bluetooth().GetAwaiter().GetResult(), 0, record: false);
+        Settings.Load();
+        var list = Settings.Sort(devices.Values);
+        foreach (var light in new[] { false, true })
+        {
+            var theme = light ? "light" : "dark";
+            using (var s = Strip.Draw(list, 2, light, out _)) Flatten(s, light).Save(Path.Combine(dir, $"strip-{theme}.png"), ImageFormat.Png);
+            foreach (var d in list)
+                using (var c = Card.Snapshot(d, 2, light)) c.Save(Path.Combine(dir, $"card-{d.Kind.ToString().ToLowerInvariant()}-{theme}.png"), ImageFormat.Png);
+        }
+        Console.WriteLine($"{list.Count} devices: " + string.Join(", ", list.Select(d => $"{d.Name} {d.Pct}%")));
+    }
+
+    // The strip on a taskbar-coloured plate, so the PNG reads on any page.
+    static Bitmap Flatten(Bitmap strip, bool light)
+    {
+        int pad = 16;
+        var b = new Bitmap(strip.Width + 2 * pad, strip.Height + pad, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(b);
+        g.Clear(light ? Color.FromArgb(238, 238, 238) : Color.FromArgb(28, 28, 28));
+        g.DrawImage(strip, pad, pad / 2);
+        return b;
+    }
 
     static void SelfTest()
     {
-        // reply captured on this PC on 2026-11-27 (mouse online, 80%, not charging)
-        if (Parse(Convert.FromHexString("0E20031314070E405080" + new string('0', 44))) != (80, true, false)) throw new Exception("online parse failed");
-        if (Parse(Convert.FromHexString("0E2000000000000064" + "0C" + new string('0', 44))) != (100, false, false)) throw new Exception("offline parse failed");
+        // receiver replies captured on this PC on 2026-11-27 (mouse online, 80%, not charging; offline)
+        if (Readers.Parse(Convert.FromHexString("0E20031314070E405080" + new string('0', 44))) != (80, true, false)) throw new Exception("online parse failed");
+        if (Readers.Parse(Convert.FromHexString("0E2000000000000064" + "0C" + new string('0', 44))) != (100, false, false)) throw new Exception("offline parse failed");
         var now = DateTime.UtcNow;
         var h = new List<History.Point> { new(now.AddHours(-5), 95, false), new(now.AddHours(-4), 90, false), new(now, 70, false) };
         if (History.DrainPerHour(h) is not double r || Math.Abs(r - 5) > 0.01) throw new Exception("drain rate failed");
@@ -139,178 +189,12 @@ static class Program
         // steps: 100 -> 80 after 2 days, then stuck at 80 for 3 more: 20% per 48 h, not per 120 h
         var steps = new List<History.Point> { new(now.AddDays(-5), 100, false), new(now.AddDays(-3), 80, false), new(now, 80, false) };
         if (History.DrainPerHour(steps) is not double st || Math.Abs(st - 20 / 48.0) > 0.001) throw new Exception($"steps failed {History.DrainPerHour(steps)}");
+        // device kinds and names from Bluetooth
+        if (Device.Guess("BT5.0 KB", false) != Kind.Keyboard || Device.Guess("BT Mouse", false) != Kind.Mouse
+            || Device.Guess("Pixel Buds Pro", false) != Kind.Headset || Device.Guess("Xbox Wireless Controller", false) != Kind.Gamepad
+            || Device.Guess("MX Keys", false) != Kind.Keyboard || Device.Guess("Ultima atom 520 pro", true) != Kind.Headset
+            || Device.Guess("Open Gear", false) != Kind.Other) throw new Exception("kind guess failed");
+        if (Device.CleanName("Ultima atom 520 pro Hands-Free AG") != "Ultima atom 520 pro") throw new Exception("clean name failed");
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "selftest.txt"), "self-test ok");
     }
-}
-
-// Layered child window of Shell_TrayWnd with per-pixel alpha, like other taskbar meters.
-sealed class Strip : NativeWindow
-{
-    int? pct; bool charging, asleep;
-    public bool Hidden;
-    IntPtr taskbar;
-    Size size;
-    readonly ContextMenuStrip menu = new();
-    readonly Card card = new();
-
-    public Strip()
-    {
-        menu.Items.Add(new ToolStripMenuItem { Enabled = false });
-        menu.Items.Add(new ToolStripMenuItem { Enabled = false });
-        menu.Items.Add("Refresh", null, async (_, _) => await Program.Update());
-        menu.Items.Add("Exit", null, (_, _) => { DestroyHandle(); Application.Exit(); });
-        menu.Opening += (_, _) =>
-        {
-            menu.Items[0].Text = Program.Status;
-            var c = History.LastFullCycle(History.Points);
-            menu.Items[1].Text = c == null ? "Last full charge: not measured yet (charge to 100%, then use it)"
-                : $"Last full charge: {c.From.Pct}% → {c.To.Pct}% in {c.Hours / 24:0.#} days" + (c.UseHours > 0 ? $", {c.UseHours:0} h of use" : "");
-        };
-    }
-
-    public void Show(int p, bool chg, bool sleep) { pct = p; charging = chg; asleep = sleep; Render(); if (card.Visible) card.Invalidate(); }
-
-    void EnsureWindow()
-    {
-        var bar = Native.FindWindow("Shell_TrayWnd", null);
-        if (bar == IntPtr.Zero) return;
-        if (Handle != IntPtr.Zero && bar == taskbar && Native.IsWindow(Handle)) return;
-        if (Handle != IntPtr.Zero) ReleaseHandle(); // old explorer is gone, and its children with it
-        taskbar = bar;
-        CreateHandle(new CreateParams
-        {
-            Parent = bar,
-            Style = unchecked((int)0x54000000), // WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS
-            ExStyle = 0x00080000 | 0x08000000,  // WS_EX_LAYERED | WS_EX_NOACTIVATE
-        });
-    }
-
-    float Scale => Native.GetDpiForWindow(taskbar) / 96f;
-
-    void Render()
-    {
-        EnsureWindow();
-        if (Handle == IntPtr.Zero || pct is not int p) return;
-        float s = Scale;
-        bool light = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 0) is 1;
-        var fg = p <= 15 ? (light ? Color.FromArgb(196, 43, 28) : Color.FromArgb(255, 99, 97)) : light ? Color.Black : Color.White;
-        fg = Color.FromArgb(asleep ? 120 : 255, fg);
-        using var icons = new Font("Segoe Fluent Icons", 16 * s, GraphicsUnit.Pixel);
-        using var bolt = new Font("Segoe Fluent Icons", 11 * s, GraphicsUnit.Pixel);
-        using var text = new Font("Segoe UI Variable Text", 13 * s, GraphicsUnit.Pixel);
-        string label = p + "%";
-        var fmt = StringFormat.GenericTypographic;
-        using var measure = new Bitmap(1, 1);
-        using var mg = Graphics.FromImage(measure);
-        var iw = mg.MeasureString("", icons, 1000, fmt).Width;
-        var tw = mg.MeasureString(label, text, 1000, fmt).Width;
-        var bw = charging ? mg.MeasureString("", bolt, 1000, fmt).Width + 2 * s : 0;
-        int pad = (int)(6 * s), gap = (int)(5 * s);
-        size = new Size((int)Math.Ceiling(pad + iw + gap + tw + bw + pad), (int)(32 * s));
-
-        using var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.Clear(Color.FromArgb(1, 0, 0, 0)); // almost invisible, but keeps the whole strip right-clickable
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            using var b = new SolidBrush(fg);
-            float cy = size.Height / 2f;
-            g.DrawString("", icons, b, pad, cy - icons.Height / 2f, fmt);
-            g.DrawString(label, text, b, pad + iw + gap, cy - text.Height / 2f, fmt);
-            if (charging) g.DrawString("", bolt, b, pad + iw + gap + tw + 2 * s, cy - bolt.Height / 2f, fmt);
-        }
-        var hbmp = bmp.GetHbitmap(Color.FromArgb(0));
-        var screen = Native.GetDC(IntPtr.Zero);
-        var mem = Native.CreateCompatibleDC(screen);
-        var old = Native.SelectObject(mem, hbmp);
-        var sz = new Native.SIZE { cx = size.Width, cy = size.Height };
-        var src = new Native.POINT();
-        var blend = new Native.BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
-        Native.UpdateLayeredWindow(Handle, screen, IntPtr.Zero, ref sz, mem, ref src, 0, ref blend, 2);
-        Native.SelectObject(mem, old); Native.DeleteObject(hbmp); Native.DeleteDC(mem); Native.ReleaseDC(IntPtr.Zero, screen);
-        Place();
-    }
-
-    public void Place()
-    {
-        var before = taskbar;
-        EnsureWindow();
-        if (Handle == IntPtr.Zero) return;
-        if (taskbar != before) { Render(); return; } // new window after an explorer restart: draw it again
-        var tray = Native.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-        if (tray == IntPtr.Zero || !Native.GetWindowRect(tray, out var tr)) return;
-        Native.GetClientRect(taskbar, out var client);
-        var pt = new Native.POINT { x = tr.left, y = tr.top };
-        Native.ScreenToClient(taskbar, ref pt);
-        int x = pt.x - size.Width - (int)(2 * Scale), y = (client.bottom - size.Height) / 2;
-        // HWND_TOP: new children land under the taskbar's XAML layer, which would hide the strip
-        if (Hidden) card.Hide();
-        Native.SetWindowPos(Handle, IntPtr.Zero, x, y, size.Width, size.Height, 0x0010 | (Hidden ? 0x0080u : 0x0040u)); // NOACTIVATE | HIDE/SHOWWINDOW
-    }
-
-    public void CheckHover()
-    {
-        if (Handle == IntPtr.Zero || Hidden || card.Visible || menu.Visible || !Native.GetWindowRect(Handle, out var r)) return;
-        var rect = Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom);
-        if (!rect.Contains(Cursor.Position)) return;
-        // the companion widget's hover card still open (it fades out): wait, so the two cards never overlap
-        if (Companion.CardOpen) return;
-        card.ShowAt(rect);
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        if (m.Msg == 0x0205) { card.Hide(); menu.Show(Cursor.Position); return; } // WM_RBUTTONUP
-        base.WndProc(ref m);
-    }
-}
-
-// Optional companion taskbar widget, named in %LOCALAPPDATA%\BatteryTray\companion.txt:
-// line 1 = window class that exists while it runs, line 2 = window class of its hover card. No file: no companion.
-static class Companion
-{
-    static readonly string[] Classes = Load();
-    static string[] Load()
-    {
-        try { return File.ReadAllLines(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryTray", "companion.txt")).Select(l => l.Trim()).ToArray(); }
-        catch { return Array.Empty<string>(); }
-    }
-    public static bool Running => Classes.Length > 0 && Classes[0] != "" && Native.FindWindow(Classes[0], null) != IntPtr.Zero;
-    public static bool CardOpen
-    {
-        get
-        {
-            if (Classes.Length < 2 || Classes[1] == "") return false;
-            var h = Native.FindWindow(Classes[1], null);
-            return h != IntPtr.Zero && Native.IsWindowVisible(h);
-        }
-    }
-}
-
-static class Native
-{
-    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
-    [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx, cy; }
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int left, top, right, bottom; }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
-
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern SafeFileHandle CreateFile(string n, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
-    [DllImport("hid.dll")] public static extern bool HidD_SetOutputReport(SafeFileHandle h, byte[] b, int l);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string? w);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string? w);
-    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
-    [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, IntPtr pos, ref SIZE size, IntPtr src, ref POINT srcPos, int key, ref BLENDFUNCTION blend, int flags);
-    [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
-    [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
-    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
-    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
-    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
-    [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
 }
