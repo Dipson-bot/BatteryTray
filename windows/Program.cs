@@ -11,7 +11,7 @@ static class Program
 
     static readonly Dictionary<string, Device> devices = new();
     static Strip strip = null!;
-    static TrayIcons? tray;
+    static TrayIcons tray = null!;
     static Card card = null!;
     static ContextMenuStrip menu = null!;
     static Dashboard dashboard = null!;
@@ -43,12 +43,12 @@ static class Program
         new Thread(() => { while (open.WaitOne()) ui.BeginInvoke(() => OpenDashboard(null)); }) { IsBackground = true }.Start();
         menu = BuildMenu();
         strip = new Strip(card, menu);
-        if (Settings.TrayIcons) tray = new TrayIcons(card, menu);
+        tray = new TrayIcons(card, menu);
         var place = new System.Windows.Forms.Timer { Interval = 1000 }; // follows taskbar/explorer restarts
-        place.Tick += (_, _) => { if (tray == null) strip.Place(); };
+        place.Tick += (_, _) => strip.Place();
         place.Start();
         var hover = new System.Windows.Forms.Timer { Interval = 50 };
-        hover.Tick += (_, _) => { if (tray == null) strip.CheckHover(); };
+        hover.Tick += (_, _) => strip.CheckHover();
         hover.Start();
         var poll = new System.Windows.Forms.Timer { Interval = 20_000 }; // quick enough to follow a 2.4 GHz / Bluetooth switch
         poll.Tick += async (_, _) => await Update();
@@ -56,7 +56,7 @@ static class Program
         _ = Update();
         if (!args.Contains(Shortcuts.Background)) OpenDashboard(null); // opened from the Start menu: show the window
         Application.Run();
-        tray?.Dispose();
+        tray.Dispose();
     }
 
     static ContextMenuStrip BuildMenu()
@@ -71,37 +71,57 @@ static class Program
             var list = Settings.Sort(devices.Values);
             foreach (var d in list)
             {
-                m.Items.Add(new ToolStripMenuItem($"{d.Name}: {d.Pct}%{(d.Charging ? ", charging" : d.Asleep ? ", asleep" : "")} ({d.Via})") { Enabled = false });
-                m.Items.Add(new ToolStripMenuItem("      " + Card.LastCycleText(d)) { Enabled = false });
+                var dev = d;
+                var item = new ToolStripMenuItem($"{d.Name}: {d.Pct}%{(d.Charging ? ", charging" : d.Asleep ? ", asleep" : "")} ({d.Via})");
+                item.DropDownItems.Add(new ToolStripMenuItem("Show on the taskbar", null, (_, _) => MoveToTray(dev, false)) { Checked = !Settings.InTray(d.Key) });
+                item.DropDownItems.Add(new ToolStripMenuItem("Hide in the tray (^)", null, (_, _) => MoveToTray(dev, true)) { Checked = Settings.InTray(d.Key) });
+                item.DropDownItems.Add(new ToolStripSeparator());
+                item.DropDownItems.Add(new ToolStripMenuItem(Card.LastCycleText(d)) { Enabled = false });
+                item.DropDownItems.Add(new ToolStripMenuItem("Open in BatteryTray", null, (_, _) => OpenDashboard(dev)));
+                m.Items.Add(item);
             }
             if (list.Count == 0) m.Items.Add(new ToolStripMenuItem("No battery devices connected") { Enabled = false });
             m.Items.Add(new ToolStripSeparator());
-            m.Items.Add(new ToolStripMenuItem("Show as notification-area icons", null, (_, _) => SetTrayMode(!Settings.TrayIcons)) { Checked = Settings.TrayIcons });
+            m.Items.Add(new ToolStripMenuItem("All devices in the tray (^)", null, (_, _) => SetTrayMode(!AllInTray)) { Checked = AllInTray });
             m.Items.Add(new ToolStripMenuItem("Start with Windows", null, (_, _) => Shortcuts.SetStartup(!Shortcuts.StartsWithWindows)) { Checked = Shortcuts.StartsWithWindows });
-            if (tray == null && list.Count > 1) m.Items.Add(new ToolStripMenuItem("Tip: drag a device to move it") { Enabled = false });
+            if (list.Count > 0) m.Items.Add(new ToolStripMenuItem("Tip: drag a device along the strip to reorder it, or onto the ^ to hide it") { Enabled = false });
             m.Items.Add("Refresh", null, async (_, _) => await Update());
-            m.Items.Add("Exit", null, (_, _) => { strip.Remove(); tray?.Dispose(); Application.Exit(); });
+            m.Items.Add("Exit", null, (_, _) => { strip.Remove(); tray.Dispose(); Application.Exit(); });
         };
         return m;
     }
 
     public static void OpenDashboard(Device? dev) => dashboard.Open(dev);
 
-    public static void SetTrayMode(bool on)
+    public static bool AllInTray => devices.Count > 0 && devices.Keys.All(Settings.InTray);
+
+    // Every device (and new ones) in the notification area, or every device back on the strip.
+    public static void SetTrayMode(bool all)
     {
-        Settings.TrayIcons = on;
+        Settings.NewToTray = all;
+        if (all) Settings.Tray.UnionWith(devices.Keys); else Settings.Tray.Clear();
         Settings.Save();
         card.Hide();
-        if (on) { strip.Remove(); tray = new TrayIcons(card, menu); }
-        else { tray?.Dispose(); tray = null; }
         Show();
     }
+
+    // One device on the strip, or hidden in the notification area (behind the ^ arrow).
+    public static void MoveToTray(Device d, bool hide)
+    {
+        if (hide) Settings.Tray.Add(d.Key); else Settings.Tray.Remove(d.Key);
+        Settings.Save();
+        card.Hide();
+        Show();
+    }
+
+    public static void Refresh() => Show();
 
     static void Show()
     {
         var list = Settings.Sort(devices.Values);
         if (strip == null) return; // --snapshot: nothing on screen
-        if (tray != null) tray.Show(list); else strip.Show(list);
+        strip.Show(list.Where(d => !Settings.InTray(d.Key)).ToList());
+        tray.Show(list.Where(d => Settings.InTray(d.Key)).ToList());
         if (dashboard.Visible) dashboard.Invalidate();
     }
 
@@ -177,7 +197,11 @@ static class Program
 
     static Device Get(string key, string name, Kind kind)
     {
-        if (!devices.TryGetValue(key, out var d)) devices[key] = d = new Device { Key = key, Hist = new History(key), Name = name, Kind = kind };
+        if (!devices.TryGetValue(key, out var d))
+        {
+            devices[key] = d = new Device { Key = key, Hist = new History(key), Name = name, Kind = kind };
+            if (strip != null) Settings.Seen(key); // not for --snapshot
+        }
         return d;
     }
 

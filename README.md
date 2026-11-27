@@ -30,7 +30,7 @@ Hover a device on the taskbar for a quick card:
 | Charges counted and full cycles used | ✓ | ✓ | ✓ |
 | History chart (24 h / 3 days / 7 days) with forecast | ✓ | ✓ | ✓ |
 | Device details (firmware, IDs, manufacturer, polling rate…) | ✓ | ✓ | ✓ |
-| Hover card on the taskbar, drag to reorder | ✓ | – | – |
+| Hover card, drag to reorder or to hide behind ^ | ✓ | – | – |
 | Starts at sign-in | ✓ (one click) | ✓ (installer) | ✓ (installer) |
 
 ### The window
@@ -41,11 +41,16 @@ Hover a device on the taskbar for a quick card:
 - **Device details:** whatever the device reports. For Bluetooth devices: address, connection type, manufacturer, model, firmware, vendor/product ID. For the 2.4 GHz receiver: receiver and mouse firmware, serial, paired mouse ID, polling rate, DPI step. On Linux: what UPower knows (vendor, model, serial, battery technology).
 - Closing the window keeps BatteryTray running in the background; opening it again shows the same window (never a second copy).
 
-### Windows: taskbar strip or tray icons
+### Windows: on the taskbar, or hidden behind the ^ arrow
 
-- **Taskbar strip** (default): every device as an icon and percentage next to the clock. **Drag** a device left or right to reorder; the order is remembered.
-- **Notification-area icons:** right-click → **Show as notification-area icons** (or the switch in the window). Each device gets its own tray icon. New icons start in the hidden-icons area (the ^ arrow); **drag** one onto the taskbar to keep it visible, or back to hide it. Windows remembers each device's place, also after the device sleeps, reconnects or BatteryTray restarts. Hover an icon for its card, click it for the window.
-- **Click** a device to open the window on it; **right-click** for each device's status, **Open BatteryTray**, **Start with Windows**, Refresh, and Exit.
+Each device can sit on the **taskbar strip** next to the clock, or be **hidden in the tray** behind the ^ arrow (the hidden-icons area). You choose per device:
+
+- **Reorder:** drag a device left or right along the strip. The order is remembered.
+- **Hide one:** drag it off the strip onto the **^ arrow** (or up off the taskbar). A hint shows *Release to hide … in the tray (^)*. It then lives behind the ^ arrow as its own icon.
+- **Bring one back:** right-click → the device → **Show on the taskbar**, or its switch in the window.
+- **Hide all:** right-click → **All devices in the tray (^)**, or the switch in the window. New devices then start there too.
+- In the tray, Windows lets you drag an icon out onto the taskbar corner or back behind the ^ arrow, and remembers each device's place across sleeps, reconnects and restarts.
+- **Click** a device (strip or tray) to open the window on it; **hover** for its card; **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Refresh and Exit.
 
 ## Supported devices
 

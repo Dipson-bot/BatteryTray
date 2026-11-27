@@ -123,7 +123,7 @@ sealed class Dashboard : Form
             var pw = g.MeasureString(pct, h2, 1000, fmt).Width;
             g.DrawString(pct, h2, d.Asleep ? dimB : fgB, row.Right - P(14) - pw, row.Y + P(21), fmt);
             g.DrawString(Fit(g, d.Name, bodyB, row.Width - P(64) - pw - P(24)), bodyB, fgB, row.X + P(62), row.Y + P(12), fmt);
-            g.DrawString(Fit(g, $"{d.Via} · {State(d)}", small, row.Width - P(64) - pw - P(24)), small, dimB, row.X + P(62), row.Y + P(32), fmt);
+            g.DrawString(Fit(g, $"{d.Via} · {State(d)}{(Settings.InTray(d.Key) ? " · in tray" : "")}", small, row.Width - P(64) - pw - P(24)), small, dimB, row.X + P(62), row.Y + P(32), fmt);
             var key = d.Key;
             hits.Add((row, () => selected = key));
             y += P(68);
@@ -131,10 +131,15 @@ sealed class Dashboard : Form
         if (devs.Count == 0) g.DrawString("No battery devices connected", body, dimB, P(24), y, fmt);
 
         // settings at the bottom of the sidebar
-        float by = client.Height - P(112);
+        float by = client.Height - P(142);
         g.DrawString("SETTINGS", caps, dimB, P(24), by, fmt);
         Toggle(g, P(24), by + P(24), "Start with Windows", Shortcuts.StartsWithWindows, () => Shortcuts.SetStartup(!Shortcuts.StartsWithWindows));
-        Toggle(g, P(24), by + P(54), "Notification-area icons", Settings.TrayIcons, () => Program.SetTrayMode(!Settings.TrayIcons));
+        Toggle(g, P(24), by + P(54), "All devices in the tray (^)", Program.AllInTray, () => Program.SetTrayMode(!Program.AllInTray));
+        if (dev != null)
+        {
+            var d0 = dev;
+            Toggle(g, P(24), by + P(84), Fit(g, $"{dev.Name} on the taskbar", body, sw - P(80)), !Settings.InTray(dev.Key), () => Program.MoveToTray(d0, !Settings.InTray(d0.Key)));
+        }
 
         if (dev == null) return;
 

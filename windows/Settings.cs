@@ -1,9 +1,15 @@
-// %LOCALAPPDATA%\BatteryTray\settings.txt: "mode=strip|tray" and "order=key1,key2,..." (the user's device order).
+// %LOCALAPPDATA%\BatteryTray\settings.txt:
+//   order=key1,key2,...  the user's device order on the taskbar strip
+//   tray=key1,...        devices hidden in the notification area (behind the ^ arrow) instead of on the strip
+//   newtray=0|1          new devices start in the notification area too
+// (version 1.1-1.2 wrote "mode=tray" for "every device in the notification area"; read as such.)
 static class Settings
 {
     static readonly string FilePath = Path.Combine(History.Dir, "settings.txt");
-    public static bool TrayIcons;
     public static List<string> Order = new();
+    public static HashSet<string> Tray = new();
+    public static bool NewToTray;
+    static bool legacyAllTray;
 
     public static void Load()
     {
@@ -13,11 +19,14 @@ static class Settings
             {
                 var kv = line.Split('=', 2);
                 if (kv.Length != 2) continue;
-                if (kv[0] == "mode") TrayIcons = kv[1].Trim() == "tray";
-                if (kv[0] == "order") Order = kv[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                var v = kv[1].Trim();
+                if (kv[0] == "order") Order = v.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                if (kv[0] == "tray") Tray = v.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
+                if (kv[0] == "newtray") NewToTray = v == "1";
+                if (kv[0] == "mode" && v == "tray") NewToTray = legacyAllTray = true;
             }
         }
-        catch { } // no settings yet: strip mode, default order
+        catch { } // no settings yet: everything on the strip, default order
     }
 
     public static void Save()
@@ -25,10 +34,21 @@ static class Settings
         try
         {
             Directory.CreateDirectory(History.Dir);
-            File.WriteAllLines(FilePath, new[] { $"mode={(TrayIcons ? "tray" : "strip")}", $"order={string.Join(",", Order)}" });
+            File.WriteAllLines(FilePath, new[] { $"order={string.Join(",", Order)}", $"tray={string.Join(",", Tray)}", $"newtray={(NewToTray ? 1 : 0)}" });
         }
         catch { } // settings are a nice-to-have
     }
+
+    // A device seen for the first time: remembered, and put in the notification area if new devices go there.
+    public static void Seen(string key)
+    {
+        if (Order.Contains(key) && !legacyAllTray) return;
+        if (!Order.Contains(key)) Order.Add(key);
+        if (NewToTray || legacyAllTray) Tray.Add(key);
+        Save();
+    }
+
+    public static bool InTray(string key) => Tray.Contains(key);
 
     // Devices in the user's order; ones never placed yet go after them (mouse first, then by name).
     public static List<Device> Sort(IEnumerable<Device> devs) =>
@@ -38,7 +58,7 @@ static class Settings
     public static void Remember(IEnumerable<Device> ordered)
     {
         var keys = ordered.Select(d => d.Key).ToList();
-        Order = keys.Concat(Order.Where(k => !keys.Contains(k))).ToList(); // keep the place of devices not connected now
+        Order = keys.Concat(Order.Where(k => !keys.Contains(k))).ToList(); // keep the place of devices not shown now
         Save();
     }
 }

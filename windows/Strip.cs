@@ -13,14 +13,16 @@ sealed class Strip : NativeWindow
     Size size;
     readonly ContextMenuStrip menu;
     readonly Card card;
-    Device? dragging; // device being dragged to a new place (left button held)
-    bool moved, wasDown;
+    Device? pressedOn;      // device under the left button since it went down
+    Point pressAt;
+    bool dragging, moved, wasDown;
+    readonly DropHint hint = new();
 
     public Strip(Card card, ContextMenuStrip menu) { this.card = card; this.menu = menu; }
 
     public void Show(List<Device> list)
     {
-        if (dragging != null) return; // keep the user's drag; the next poll redraws
+        if (pressedOn != null) return; // keep the user's drag; the next poll redraws
         devices = list;
         Render();
         if (card.Visible) card.Invalidate();
@@ -135,23 +137,40 @@ sealed class Strip : NativeWindow
         bool down = (Native.GetAsyncKeyState(Native.GetSystemMetrics(23) != 0 ? 0x02 : 0x01) & 0x8000) != 0; // left button (or right when swapped)
         bool pressed = down && !wasDown; // a drag starts only with a press over the strip, not one carried in
         wasDown = down;
-        if (dragging != null)
+        if (pressedOn != null)
         {
-            if (down) { DragTo(c.X - strip.Left); return; }
-            var clicked = dragging;
-            dragging = null;
-            if (moved) Settings.Remember(devices); // dropped: keep this order
-            else Program.OpenDashboard(clicked);   // a click without moving opens the window on that device
+            bool off = OffStrip(c, strip);
+            if (down)
+            {
+                // a drag starts once the cursor has moved a few pixels; less than that is a click
+                var ds = SystemInformation.DragSize;
+                if (!dragging && (Math.Abs(c.X - pressAt.X) > ds.Width || Math.Abs(c.Y - pressAt.Y) > ds.Height)) { dragging = true; card.Hide(); }
+                if (!dragging) return;
+                if (off) hint.ShowAt(c, $"Release to hide {pressedOn.Name} in the tray (^)");
+                else { hint.Hide(); DragTo(c.X - strip.Left); }
+                return;
+            }
+            var released = pressedOn;
+            pressedOn = null;
+            hint.Hide();
+            if (!dragging) Program.OpenDashboard(released);  // pressed and released in place: open the window
+            else if (off) Program.MoveToTray(released, true); // dropped on the ^ side or above the taskbar
+            else if (moved) Settings.Remember(devices);      // dropped on the strip: keep this order
+            dragging = false;
+            if (moved || off) Program.Refresh();
             return;
         }
         if (!strip.Contains(c)) return; // the card hides itself once the cursor leaves the strip
         var hit = ItemAt(c.X - strip.Left);
         if (hit == null) return;
-        if (pressed) { dragging = hit; moved = false; card.Hide(); return; }
+        if (pressed) { pressedOn = hit; pressAt = c; dragging = moved = false; return; }
         if (down) return;
         var (dev, x, w) = items.First(i => i.dev == hit);
         if (!card.Visible || card.Dev != dev) card.ShowFor(dev, new Rectangle(strip.Left + x, strip.Top, w, strip.Height), strip);
     }
+
+    // Off the strip: to the right of it (where the ^ arrow is) or up above the taskbar.
+    bool OffStrip(Point c, Rectangle strip) => c.X > strip.Right + (int)(8 * Scale) || c.Y < strip.Top - (int)(12 * Scale);
 
     Device? ItemAt(int x)
     {
@@ -162,19 +181,19 @@ sealed class Strip : NativeWindow
     // Moves the dragged device to the slot under the cursor, redrawing as it goes.
     void DragTo(int x)
     {
-        if (dragging == null) return;
-        int from = devices.IndexOf(dragging);
-        int to = items.Count(i => i.dev != dragging && x > i.x + i.w / 2);
+        if (pressedOn is not { } dev) return;
+        int from = devices.IndexOf(dev);
+        int to = items.Count(i => i.dev != dev && x > i.x + i.w / 2);
         if (from < 0 || to == from) return;
         devices.RemoveAt(from);
-        devices.Insert(Math.Min(to, devices.Count), dragging);
+        devices.Insert(Math.Min(to, devices.Count), dev);
         moved = true;
         Render();
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x0205 && dragging == null) { card.Hide(); menu.Show(Cursor.Position); return; } // WM_RBUTTONUP
+        if (m.Msg == 0x0205 && pressedOn == null) { card.Hide(); menu.Show(Cursor.Position); return; } // WM_RBUTTONUP
         base.WndProc(ref m);
     }
 }

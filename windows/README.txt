@@ -11,12 +11,14 @@ and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiv
                details (firmware, IDs, manufacturer, polling rate...)
   Hover        a device's card: level, time left, how long a full charge lasts,
                12-hour history with a 12-hour forecast, last full charge
-  Drag         a device left or right to reorder (remembered)
-  Right-click  "Open BatteryTray", each device's status,
-               "Show as notification-area icons", "Start with Windows", Refresh, Exit
+  Drag         a device left or right to reorder (remembered), or off the strip
+               onto the ^ arrow to hide it in the tray
+  Right-click  "Open BatteryTray"; per device: "Show on the taskbar" / "Hide in the
+               tray (^)"; "All devices in the tray (^)", "Start with Windows",
+               Refresh, Exit
 
-  Notification-area icons: one tray icon per device, which you can drag onto the
-  taskbar or into the hidden-icons area (the ^ arrow). Turn off the same way.
+  Hidden devices get their own tray icon behind the ^ arrow. Windows lets you drag
+  it onto the taskbar corner or back, and remembers its place per device.
 
 Install
   1. Unzip this folder somewhere permanent, e.g. %LOCALAPPDATA%\Programs\BatteryTray
