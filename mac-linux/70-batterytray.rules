@@ -1,0 +1,2 @@
+# Lets the signed-in user read the HS6219 2.4 GHz mouse receiver (32C2:0027) without root.
+KERNEL=="hidraw*", ATTRS{idVendor}=="32c2", ATTRS{idProduct}=="0027", TAG+="uaccess"

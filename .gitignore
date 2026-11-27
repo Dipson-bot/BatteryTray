@@ -1,0 +1,11 @@
+bin/
+obj/
+out/
+dist/
+*.user
+*.pdb
+selftest.txt
+__pycache__/
+*.pyc
+.venv/
+venv/
