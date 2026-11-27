@@ -28,6 +28,7 @@ sealed class TrayIcons : IDisposable
                 ni = new NotifyIcon { ContextMenuStrip = menu };
                 var key = d.Key;
                 ni.MouseMove += (_, _) => Hover(key);
+                ni.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) { card.Hide(); Program.OpenDashboard(devices.FirstOrDefault(x => x.Key == key)); } };
                 icons[key] = ni;
             }
             var old = ni.Icon;

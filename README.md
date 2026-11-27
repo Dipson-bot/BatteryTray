@@ -4,31 +4,48 @@ See the battery level of your wireless devices at a glance, including mice, keyb
 
 ![BatteryTray on the Windows 11 taskbar: mouse 80%, keyboard 83%, next to the clock](docs/taskbar.png)
 
-Hover a device for its card:
+Open **BatteryTray** from the Start menu (or click a device on the taskbar) for the full window: every device, its learned estimates, how many times it was charged, its history and its details.
+
+![The BatteryTray window: mouse at 80% with time left, full charge, charges, full cycles, battery history and device details](docs/window-mouse-dark.png)
+
+![The BatteryTray window in light mode, keyboard selected](docs/window-keyboard-light.png)
+
+Hover a device on the taskbar for a quick card:
 
 | Dark | Light |
 |---|---|
 | ![Mouse card, dark](docs/card-mouse-dark.png) | ![Keyboard card, light](docs/card-keyboard-light.png) |
 
-*Screenshots taken from the app on Windows 11. A new device shows "Learning…" until its battery has dropped for a while; then the tiles show time left and how long a full charge lasts.*
+*Screenshots taken from the app on Windows 11. A new device shows "Learning…" until its battery has dropped for a while; then the tiles show time left and how long a full charge lasts. The macOS and Linux window shows the same information.*
 
 ## Features
 
 | | Windows 10/11 | macOS | Linux (Ubuntu, Mint, Fedora…) |
 |---|---|---|---|
 | Where it shows | Taskbar next to the clock, or notification-area icons | Menu bar | System tray |
+| BatteryTray window (search "BatteryTray") | ✓ Start menu | ✓ Spotlight / Applications | ✓ app menu |
 | Every connected battery device | ✓ | ✓ | ✓ |
 | Level, charging, asleep | ✓ | ✓ | ✓ |
-| Time left and full-charge estimate, learned from use | ✓ (card) | ✓ (menu) | ✓ (menu) |
-| 12 h history chart and forecast | ✓ | – | – |
-| Drag devices into your own order | ✓ | – | – |
-| Starts at sign-in | ✓ (shortcut) | ✓ (installer) | ✓ (installer) |
+| Time left and full-charge estimate, learned from use | ✓ | ✓ | ✓ |
+| Charges counted and full cycles used | ✓ | ✓ | ✓ |
+| History chart (24 h / 3 days / 7 days) with forecast | ✓ | ✓ | ✓ |
+| Device details (firmware, IDs, manufacturer, polling rate…) | ✓ | ✓ | ✓ |
+| Hover card on the taskbar, drag to reorder | ✓ | – | – |
+| Starts at sign-in | ✓ (one click) | ✓ (installer) | ✓ (installer) |
+
+### The window
+
+- **Devices** on the left, the selected one on the right: level, **time left**, how long a **full charge** lasts, how many times it was **charged** and how many **full cycles** it has used (counted since BatteryTray first saw it, beyond the 7-day history).
+- **Battery history** for the last 24 hours, 3 days or 7 days, with a forecast at the learned rate.
+- **Battery life:** drain per hour of use and per day, the last full charge as measured, tracking start.
+- **Device details:** whatever the device reports. For Bluetooth devices: address, connection type, manufacturer, model, firmware, vendor/product ID. For the 2.4 GHz receiver: receiver and mouse firmware, serial, paired mouse ID, polling rate, DPI step. On Linux: what UPower knows (vendor, model, serial, battery technology).
+- Closing the window keeps BatteryTray running in the background; opening it again shows the same window (never a second copy).
 
 ### Windows: taskbar strip or tray icons
 
 - **Taskbar strip** (default): every device as an icon and percentage next to the clock. **Drag** a device left or right to reorder; the order is remembered.
 - **Notification-area icons:** right-click → **Show as notification-area icons**. Each device gets its own tray icon, which Windows lets you drag onto the taskbar or into the hidden-icons area (the ^ arrow). Hover an icon for the same card.
-- **Right-click** for each device's status and last full charge, **Start with Windows**, Refresh, and Exit.
+- **Click** a device to open the window on it; **right-click** for each device's status, **Open BatteryTray**, **Start with Windows**, Refresh, and Exit.
 
 ## Supported devices
 
@@ -58,7 +75,7 @@ Get the latest files from the [**Releases**](../../releases/latest) page:
 2. Double-click `BatteryTray.exe`. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (the app is not code-signed).
 3. Right-click the battery strip → **Start with Windows**.
 
-BatteryTray adds itself to the Start menu on first run, so you can find it later by searching for **BatteryTray**.
+BatteryTray adds itself to the Start menu on first run, so you can open its window later by searching for **BatteryTray**. Started with Windows, it stays quietly on the taskbar.
 
 ### Linux (Ubuntu, Linux Mint, Fedora and other apt/dnf distributions)
 
@@ -66,7 +83,7 @@ BatteryTray adds itself to the Start menu on first run, so you can find it later
    ```bash
    bash install-linux.sh
    ```
-   It asks for your password once. It installs Python's venv, PyGObject, the AppIndicator library and `upower`, and adds a small udev rule so you can read the 2.4 GHz receiver without root.
+   It asks for your password once. It installs Python's venv, PyGObject, the AppIndicator library, Tkinter (for the window) and `upower`, adds a small udev rule so you can read the 2.4 GHz receiver without root, and adds **BatteryTray** to your app menu.
 2. Unplug and replug the receiver once (if you use one).
 3. **Fedora (GNOME):** open the *Extensions* app and turn on **AppIndicator and KStatusNotifierItem Support**, then log out and back in. Ubuntu and Mint show tray icons already.
 
@@ -79,7 +96,9 @@ BatteryTray adds itself to the Start menu on first run, so you can find it later
    If Python 3 is missing, macOS offers to install the Command Line Tools; accept, then run the command again.
 2. If macOS asks to allow **Input Monitoring** for Python, allow it in *System Settings → Privacy & Security*, then choose **Refresh** in the menu.
 
-On macOS and Linux the icon shows the **lowest** battery of all your devices (the one to charge first); click it for every device's level and estimates.
+It also adds **BatteryTray.app** to the Applications folder in your home folder, so Spotlight finds the window.
+
+On macOS and Linux the menu bar / tray icon shows the **lowest** battery of all your devices (the one to charge first); click it for every device's level and estimates, or **Open BatteryTray** for the window.
 
 ## How the estimates work
 
@@ -115,7 +134,7 @@ BatteryTray works entirely offline. It never connects to the internet, and its h
 
 ## Uninstall
 
-- **Windows:** right-click the strip → untick **Start with Windows** → Exit, then delete the folder and the *BatteryTray* shortcut in the Start menu (right-click it → Open file location).
+- **Windows:** in the window, turn off **Start with Windows**; right-click the strip → Exit; then delete the folder and the *BatteryTray* shortcut in the Start menu (right-click it → Open file location).
 - **Linux:** `bash install-linux.sh --uninstall`
 - **macOS:** `bash install-macos.sh --uninstall`
 
@@ -128,8 +147,8 @@ Your battery history is kept unless you delete the folder listed under Privacy.
   cd windows
   dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ..\dist\BatteryTray
   ```
-  `BatteryTray.exe --test` runs the self-test; `BatteryTray.exe --snapshot <folder>` saves the strip and each device's card as PNG images.
-- **macOS / Linux:** `mac-linux/batterytray.py` is a single Python 3 file (needs `hidapi`, `pystray`, `pillow`). `python3 batterytray.py --test` runs the self-test.
+  `BatteryTray.exe --test` runs the self-test; `BatteryTray.exe --snapshot <folder>` saves the strip, each device's card and the window as PNG images.
+- **macOS / Linux:** `mac-linux/batterytray.py` is a single Python 3 file (needs `hidapi`, `pystray`, `pillow`, and Tkinter for the window). `python3 batterytray.py --window` opens the window; `--test` runs the self-test.
 
 ## License
 

@@ -5,11 +5,15 @@ Battery levels of your wireless devices next to the taskbar clock: every connect
 Bluetooth device that reports a battery (keyboards, mice, headphones, controllers...)
 and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiver").
 
+  Window       search "BatteryTray" in the Start menu, or click a device on the
+               taskbar: every device with time left, full charge, charges counted,
+               full cycles, 24 h / 3 day / 7 day history, battery life and device
+               details (firmware, IDs, manufacturer, polling rate...)
   Hover        a device's card: level, time left, how long a full charge lasts,
                12-hour history with a 12-hour forecast, last full charge
   Drag         a device left or right to reorder (remembered)
-  Right-click  each device's status, "Show as notification-area icons",
-               "Start with Windows", Refresh, Exit
+  Right-click  "Open BatteryTray", each device's status,
+               "Show as notification-area icons", "Start with Windows", Refresh, Exit
 
   Notification-area icons: one tray icon per device, which you can drag onto the
   taskbar or into the hidden-icons area (the ^ arrow). Turn off the same way.

@@ -14,7 +14,9 @@ static class Program
     static TrayIcons? tray;
     static Card card = null!;
     static ContextMenuStrip menu = null!;
+    static Dashboard dashboard = null!;
     static DateTime lastPoll = DateTime.UtcNow;
+    static bool readingSpecs;
 
     [STAThread]
     static void Main(string[] args)
@@ -22,7 +24,12 @@ static class Program
         if (args.Contains("--test")) { SelfTest(); return; }
         if (args.Length >= 2 && args[0] == "--snapshot") { Snapshot(args[1]); return; }
         using var single = new Mutex(true, "BatteryTray.Strip", out bool first);
-        if (!first) return;
+        using var open = new EventWaitHandle(false, EventResetMode.AutoReset, "BatteryTray.Open");
+        if (!first)
+        {
+            open.Set(); // already running: ask it to show its window instead of starting a second copy
+            return;
+        }
         ApplicationConfiguration.Initialize();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => // log instead of a crash dialog behind the taskbar
@@ -30,6 +37,10 @@ static class Program
         Settings.Load();
         Shortcuts.Ensure();
         card = new Card();
+        dashboard = new Dashboard { Devices = () => Settings.Sort(devices.Values) };
+        var ui = new Control();
+        ui.CreateControl();
+        new Thread(() => { while (open.WaitOne()) ui.BeginInvoke(() => OpenDashboard(null)); }) { IsBackground = true }.Start();
         menu = BuildMenu();
         strip = new Strip(card, menu);
         if (Settings.TrayIcons) tray = new TrayIcons(card, menu);
@@ -43,6 +54,7 @@ static class Program
         poll.Tick += async (_, _) => await Update();
         poll.Start();
         _ = Update();
+        if (!args.Contains(Shortcuts.Background)) OpenDashboard(null); // opened from the Start menu: show the window
         Application.Run();
         tray?.Dispose();
     }
@@ -54,6 +66,8 @@ static class Program
         {
             card.Hide();
             m.Items.Clear();
+            m.Items.Add(new ToolStripMenuItem("Open BatteryTray", null, (_, _) => OpenDashboard(null)) { Font = new Font(m.Font, FontStyle.Bold) });
+            m.Items.Add(new ToolStripSeparator());
             var list = Settings.Sort(devices.Values);
             foreach (var d in list)
             {
@@ -71,7 +85,9 @@ static class Program
         return m;
     }
 
-    static void SetTrayMode(bool on)
+    public static void OpenDashboard(Device? dev) => dashboard.Open(dev);
+
+    public static void SetTrayMode(bool on)
     {
         Settings.TrayIcons = on;
         Settings.Save();
@@ -84,7 +100,9 @@ static class Program
     static void Show()
     {
         var list = Settings.Sort(devices.Values);
+        if (strip == null) return; // --snapshot: nothing on screen
         if (tray != null) tray.Show(list); else strip.Show(list);
+        if (dashboard.Visible) dashboard.Invalidate();
     }
 
     internal static async Task Update()
@@ -97,6 +115,36 @@ static class Program
         lastPoll = nowUtc;
         Apply(dongle, bt, since, record: true);
         Show();
+        await ReadSpecs(TimeSpan.FromMinutes(dashboard.Visible ? 1 : 30));
+    }
+
+    // Device details (read-only, from Windows' cache or the receiver), refreshed now and then. A device that
+    // reports its own type over Bluetooth replaces the type guessed from its name.
+    static async Task ReadSpecs(TimeSpan maxAge)
+    {
+        if (readingSpecs) return;
+        readingSpecs = true;
+        try
+        {
+            foreach (var d in devices.Values.ToList())
+            {
+                if (DateTime.UtcNow - d.SpecsAt < maxAge) continue;
+                var specs = new List<(string, string)>();
+                if (d.Key == "mouse")
+                {
+                    specs.AddRange(await Task.Run(Readers.ReceiverSpecs));
+                    if (d.Address == "") d.Address = await Readers.PairedAddress(BtMouseName); // its Bluetooth side, if paired
+                }
+                var (bt, kind) = await Readers.BluetoothSpecs(d.Address);
+                specs.AddRange(bt);
+                if (kind is Kind k && d.Key != "mouse") { d.Kind = k; d.KindFromDevice = true; }
+                if (d.Key == "mouse") d.KindFromDevice = true;
+                d.Specs = specs;
+                d.SpecsAt = DateTime.UtcNow;
+            }
+        }
+        finally { readingSpecs = false; }
+        Show();
     }
 
     // Folds one round of readings into the device list.
@@ -105,7 +153,11 @@ static class Program
         var seen = new HashSet<string>();
         var btMouse = bt.FirstOrDefault(b => b.Name == BtMouseName);
         if (dongle is { online: true } dg) Set("mouse", "Mouse", Kind.Mouse, "2.4 GHz", dg.pct, dg.charging, since, record, seen);
-        else if (btMouse != null) Set("mouse", "Mouse", Kind.Mouse, "Bluetooth", btMouse.Pct, false, since, record, seen);
+        else if (btMouse != null)
+        {
+            Set("mouse", "Mouse", Kind.Mouse, "Bluetooth", btMouse.Pct, false, since, record, seen);
+            devices["mouse"].Address = btMouse.Address; // remembered for its details while it is on 2.4 GHz again
+        }
         else if (dongle is { } asleep && (devices.ContainsKey("mouse") || asleep.pct > 0))
         {
             // receiver plugged in, mouse asleep: keep the last level (the receiver remembers it at start)
@@ -118,6 +170,7 @@ static class Program
         {
             var name = Device.CleanName(b.Name);
             Set("bt-" + b.Address, name, Device.Guess(name, b.HandsFree), "Bluetooth", b.Pct, false, since, record, seen); // shortcut: connected counts as in use
+            devices["bt-" + b.Address].Address = b.Address;
         }
         foreach (var gone in devices.Keys.Except(seen).ToList()) devices.Remove(gone); // disconnected: off the taskbar
     }
@@ -131,7 +184,8 @@ static class Program
     static void Set(string key, string name, Kind kind, string via, int pct, bool charging, int since, bool record, HashSet<string> seen)
     {
         var d = Get(key, name, kind);
-        d.Name = name; d.Kind = kind; d.Via = via; d.Pct = pct; d.Charging = charging; d.Asleep = false;
+        d.Name = name; d.Via = via;
+        if (!d.KindFromDevice) d.Kind = kind; d.Pct = pct; d.Charging = charging; d.Asleep = false;
         if (record) { d.Hist.AddActive(since); d.Hist.Record(pct, charging); }
         seen.Add(key);
     }
@@ -145,12 +199,22 @@ static class Program
         Apply(Readers.Dongle(), Readers.Bluetooth().GetAwaiter().GetResult(), 0, record: false);
         Settings.Load();
         var list = Settings.Sort(devices.Values);
+        ReadSpecs(TimeSpan.Zero).GetAwaiter().GetResult();
+        dashboard = new Dashboard { Devices = () => list };
         foreach (var light in new[] { false, true })
         {
             var theme = light ? "light" : "dark";
             using (var s = Strip.Draw(list, 2, light, out _)) Flatten(s, light).Save(Path.Combine(dir, $"strip-{theme}.png"), ImageFormat.Png);
             foreach (var d in list)
                 using (var c = Card.Snapshot(d, 2, light)) c.Save(Path.Combine(dir, $"card-{d.Kind.ToString().ToLowerInvariant()}-{theme}.png"), ImageFormat.Png);
+            foreach (var d in list)
+            {
+                dashboard.Select(d.Key);
+                using (var probe = new Bitmap(1, 1)) using (var pg = Graphics.FromImage(probe)) dashboard.Draw(pg, 2, new Size(Dashboard.W * 2, Dashboard.H * 2), light);
+                using var win = new Bitmap(Dashboard.W * 2, Math.Max(Dashboard.H * 2, (int)dashboard.ContentHeight)); // whole window, no scrolling
+                using (var g = Graphics.FromImage(win)) dashboard.Draw(g, 2, win.Size, light);
+                win.Save(Path.Combine(dir, $"window-{d.Kind.ToString().ToLowerInvariant()}-{theme}.png"), ImageFormat.Png);
+            }
         }
         Console.WriteLine($"{list.Count} devices: " + string.Join(", ", list.Select(d => $"{d.Name} {d.Pct}%")));
     }

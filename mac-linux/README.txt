@@ -15,14 +15,18 @@ less, blue = charging). Click it for every device:
   - the last measured full charge
   - Refresh, Quit
 It learns from use: each discharge refines "% per hour of use", averaged over all of
-them (7 days of history per device). There is no hover card or chart here: tray menus
-can only show text.
+them (7 days of history per device).
+
+The window (tray menu > Open BatteryTray; Linux app menu or macOS Spotlight:
+"BatteryTray"): every device with time left, full charge, charges counted, full
+cycles, a 24 h / 3 day / 7 day history chart, battery life and device details.
 
 Linux (Ubuntu, Linux Mint, Fedora; other apt/dnf distros)
   1. Unzip, open a terminal in the folder, run:   bash install-linux.sh
      It asks for your password once to install: python3-venv, PyGObject, the
-     AppIndicator library, upower, and a udev rule so you can read the 2.4 GHz
-     receiver without root (/etc/udev/rules.d/70-batterytray.rules).
+     AppIndicator library, Tkinter (the window), upower, and a udev rule so you can
+     read the 2.4 GHz receiver without root (/etc/udev/rules.d/70-batterytray.rules).
+     Adds BatteryTray to the app menu.
   2. Unplug and replug the receiver once (if you use one).
   3. Fedora (GNOME): open Extensions and turn on "AppIndicator and KStatusNotifierItem
      Support", then log out and in. Ubuntu shows tray icons already; Mint (Cinnamon) too.
@@ -34,10 +38,12 @@ macOS
      (If python3 is missing, macOS offers the Command Line Tools; install, re-run.)
   2. If macOS asks to allow Input Monitoring for Python, allow it in System Settings >
      Privacy & Security, then click Refresh in the menu.
-  Starts at sign-in (~/Library/LaunchAgents/com.batterytray.plist).
+  Adds ~/Applications/BatteryTray.app (Spotlight finds it) and starts at sign-in
+  (~/Library/LaunchAgents/com.batterytray.plist).
   Uninstall: bash install-macos.sh --uninstall
 
 Check / troubleshoot
+  .../venv/bin/python batterytray.py --window the window
   .../venv/bin/python batterytray.py --once   one reading of every device
   .../venv/bin/python batterytray.py --test   self-test
   The receiver's mouse has another Bluetooth name than "BT Mouse"? Set

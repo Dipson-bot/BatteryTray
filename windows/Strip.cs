@@ -138,8 +138,10 @@ sealed class Strip : NativeWindow
         if (dragging != null)
         {
             if (down) { DragTo(c.X - strip.Left); return; }
+            var clicked = dragging;
             dragging = null;
             if (moved) Settings.Remember(devices); // dropped: keep this order
+            else Program.OpenDashboard(clicked);   // a click without moving opens the window on that device
             return;
         }
         if (!strip.Contains(c)) return; // the card hides itself once the cursor leaves the strip

@@ -1,4 +1,8 @@
+using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
+using Windows.Devices.Bluetooth;
+using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Devices.HumanInterfaceDevice;
 
@@ -14,6 +18,10 @@ sealed class Device
     public int Pct;
     public bool Charging, Asleep;
     public required History Hist { get; init; }
+    public string Address = "";               // Bluetooth address (12 hex digits); "" for the receiver's mouse on 2.4 GHz
+    public List<(string key, string value)> Specs = new();
+    public DateTime SpecsAt;                  // when Specs were last read
+    public bool KindFromDevice;               // kind reported by the device itself, not guessed from the name
 
     public string Glyph => Kind switch // Segoe Fluent Icons
     {
@@ -79,6 +87,14 @@ static class Readers
         return found.Values.ToList();
     }
 
+    // Bluetooth address of a paired device by name, connected or not (12 hex digits), or "".
+    public static async Task<string> PairedAddress(string name)
+    {
+        var all = await DeviceInformation.FindAllAsync("System.Devices.DeviceInstanceId:~<\"BTHLE\\DEV_\"", null, DeviceInformationKind.Device);
+        var d = all.FirstOrDefault(x => x.Name.Trim() == name);
+        return d == null ? "" : Regex.Match(d.Id, @"Dev_([0-9A-Fa-f]{12})").Groups[1].Value.ToLowerInvariant();
+    }
+
     // The HS6219 2.4 GHz receiver (32C2:0027). Null = no receiver plugged in.
     // Protocol: vendor collection FF0F:0001, output report 0E 20 (16 bytes) -> input 0E 20 ... (32 bytes),
     // b[8] & 0x7F = battery %, b[8] bit 7 = charging, b[9] bit 7 = mouse online (awake). Checked on real hardware.
@@ -108,4 +124,131 @@ static class Readers
     }
 
     public static (int pct, bool online, bool charging) Parse(byte[] b) => (b[8] & 0x7F, (b[9] & 0x80) != 0, (b[8] & 0x80) != 0);
+
+    // ---- device details (read-only queries) ----
+
+    // Receiver and mouse details: firmware (0x21 receiver, 0x61 mouse), paired mouse ID (0x2D), current mode with
+    // polling rate and DPI step (0x60), DPI steps (0x62). The mouse answers only while awake.
+    public static List<(string, string)> ReceiverSpecs()
+    {
+        var r = new List<(string, string)>();
+        try
+        {
+            var sel = HidDevice.GetDeviceSelector(0xFF0F, 0x0001, 0x32C2, 0x0027);
+            var dev = DeviceInformation.FindAllAsync(sel).AsTask().Result.FirstOrDefault();
+            if (dev == null) return r;
+            using var h = Native.CreateFile(dev.Id, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+            if (h.IsInvalid) return r;
+            using var fs = new FileStream(h, FileAccess.ReadWrite, 32, true);
+            var serial = new StringBuilder(128);
+            Native.HidD_GetSerialNumberString(h, serial, 256);
+            r.Add(("Receiver", "HS6219 2.4 GHz receiver"));
+            r.Add(("Receiver USB ID", "32C2:0027"));
+            if (serial.Length > 0) r.Add(("Receiver serial", serial.ToString()));
+            if (Ask(h, fs, 0x21) is { } rx) r.Add(("Receiver firmware", Firmware(rx)));
+            if (Ask(h, fs, 0x2D) is { } pair && pair[2..6].Any(b => b != 0)) r.Add(("Paired mouse ID", BitConverter.ToUInt32(pair, 2).ToString("X8")));
+            if (Ask(h, fs, 0x61) is { } mo) r.Add(("Mouse firmware", Firmware(mo)));
+            if (Ask(h, fs, 0x60) is { } set)
+            {
+                int mode = set[2] & 3, b = set[4 + mode];
+                r.Add(("Polling rate (2.4 GHz)", new[] { 125, 250, 500, 1000 }[(b >> 4) & 3] + " Hz"));
+                if (Ask(h, fs, 0x62) is { } dpi)
+                {
+                    int steps = dpi[3..11].Count(x => x != 0xFF);
+                    if (steps > 0) r.Add(("DPI step", $"{(b & 7) + 1} of {steps}"));
+                }
+            }
+        }
+        catch { } // receiver unplugged: show what was read
+        return r;
+    }
+
+    static string Firmware(byte[] b)
+    {
+        var name = Encoding.ASCII.GetString(b, 22, 8).TrimEnd('\0', ' ');
+        return (name.Length > 0 && name.All(c => c >= 32 && c < 127) ? name + " " : "") + $"{b[18]:X2}.{b[19]:X2}";
+    }
+
+    static byte[]? Ask(SafeFileHandle h, FileStream fs, byte op)
+    {
+        var tx = new byte[16]; tx[0] = 0x0E; tx[1] = op;
+        if (!Native.HidD_SetOutputReport(h, tx, tx.Length)) return null;
+        for (int i = 0; i < 5; i++)
+        {
+            var rx = new byte[32];
+            var t = fs.ReadAsync(rx, 0, 32);
+            if (!t.Wait(600)) return null;
+            if (t.Result == 32 && rx[0] == 0x0E && rx[1] == op) return rx;
+        }
+        return null;
+    }
+
+    // Bluetooth details: address, and for Bluetooth LE the Device Information service (manufacturer, model,
+    // firmware, IDs) from Windows' cache, plus the device's own type (appearance / class of device).
+    public static async Task<(List<(string, string)> specs, Kind? kind)> BluetoothSpecs(string address)
+    {
+        var r = new List<(string, string)>();
+        Kind? kind = null;
+        if (address.Length != 12) return (r, kind);
+        r.Add(("Bluetooth address", string.Join(":", Enumerable.Range(0, 6).Select(i => address.Substring(i * 2, 2).ToUpperInvariant()))));
+        ulong addr = Convert.ToUInt64(address, 16);
+        try
+        {
+            using var le = await BluetoothLEDevice.FromBluetoothAddressAsync(addr);
+            if (le != null)
+            {
+                r.Add(("Connection", "Bluetooth Low Energy"));
+                if (le.Appearance.Category == BluetoothLEAppearanceCategories.HumanInterfaceDevice)
+                    kind = le.Appearance.SubCategory switch
+                    {
+                        1 => Kind.Keyboard, 2 => Kind.Mouse, 3 or 4 => Kind.Gamepad, 5 or 6 or 7 => Kind.Pen, _ => null,
+                    };
+                var svc = await le.GetGattServicesForUuidAsync(GattServiceUuids.DeviceInformation, BluetoothCacheMode.Cached);
+                foreach (var s in svc.Services)
+                    using (s)
+                    {
+                        var chars = await s.GetCharacteristicsAsync(BluetoothCacheMode.Cached);
+                        foreach (var c in chars.Characteristics)
+                        {
+                            var v = await c.ReadValueAsync(BluetoothCacheMode.Cached);
+                            if (v.Status != GattCommunicationStatus.Success) continue;
+                            var b = new byte[v.Value.Length];
+                            Windows.Storage.Streams.DataReader.FromBuffer(v.Value).ReadBytes(b);
+                            var id = c.Uuid.ToString().Substring(4, 4);
+                            var text = Encoding.UTF8.GetString(b).Trim('\0', ' ');
+                            var label = id switch
+                            {
+                                "2a29" => "Manufacturer", "2a24" => "Model", "2a25" => "Serial number",
+                                "2a27" => "Hardware version", "2a26" => "Firmware version", "2a28" => "Software version", _ => null,
+                            };
+                            if (label != null && text.Length > 0 && text.All(ch => !char.IsControl(ch))) r.Add((label, text));
+                            if (id == "2a50" && b.Length >= 7) // PnP ID: source, vendor, product, version (little-endian)
+                                r.Add(("Vendor / product ID", $"{BitConverter.ToUInt16(b, 1):X4}:{BitConverter.ToUInt16(b, 3):X4} (version {BitConverter.ToUInt16(b, 5):X4})"));
+                        }
+                    }
+                return (r, kind);
+            }
+            using var classic = await BluetoothDevice.FromBluetoothAddressAsync(addr);
+            if (classic != null)
+            {
+                r.Add(("Connection", "Bluetooth Classic"));
+                var cod = classic.ClassOfDevice;
+                kind = cod.MajorClass switch
+                {
+                    BluetoothMajorClass.AudioVideo => Kind.Headset,
+                    BluetoothMajorClass.Phone => Kind.Phone,
+                    BluetoothMajorClass.Peripheral => cod.MinorClass switch
+                    {
+                        BluetoothMinorClass.PeripheralJoystick or BluetoothMinorClass.PeripheralGamepad => Kind.Gamepad,
+                        BluetoothMinorClass.PeripheralDigitalPen => Kind.Pen,
+                        _ => ((int)cod.RawValue & 0xC0) switch { 0x40 => Kind.Keyboard, 0x80 => Kind.Mouse, _ => null },
+                    },
+                    _ => null,
+                };
+                r.Add(("Device class", $"{cod.MajorClass} / {cod.MinorClass}"));
+            }
+        }
+        catch { } // radio off or device gone: show the address only
+        return (r, kind);
+    }
 }

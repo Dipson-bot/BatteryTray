@@ -226,10 +226,10 @@ sealed class Card : Form
         return s.TrimEnd() + "…";
     }
 
-    static string UseHours(double h) => h >= 1 ? $"{h:0} h" : $"{h * 60:0} min"; // hours of use stay hours
-    static string Hours(double h) => h >= 48 ? $"{h / 24:0.#} days" : h >= 1 ? $"{h:0} h" : $"{h * 60:0} min";
+    public static string UseHours(double h) => h >= 1 ? $"{h:0} h" : $"{h * 60:0} min"; // hours of use stay hours
+    public static string Hours(double h) => h >= 48 ? $"{h / 24:0.#} days" : h >= 1 ? $"{h:0} h" : $"{h * 60:0} min";
 
-    static GraphicsPath Round(float x, float y, float w, float h, float r)
+    public static GraphicsPath Round(float x, float y, float w, float h, float r)
     {
         var p = new GraphicsPath();
         float dd = Math.Min(2 * r, Math.Min(w, h));

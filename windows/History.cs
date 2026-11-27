@@ -20,20 +20,58 @@ sealed class History
     }
 
     public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryTray");
-    readonly string file;
+    readonly string file, statsFile;
     public readonly List<Point> Points;
     int pendingActive; // seconds of use not yet written with a point
 
-    // The mouse keeps the original history.csv, so history recorded by version 1.0 carries over.
-    public History(string key) : this(Path.Combine(Dir, key == "mouse" ? "history.csv" : $"history-{key}.csv"), true) { }
+    // Lifetime counters (not limited to the 7 days of points): charges seen and % discharged since tracking began.
+    public DateTime Since { get; private set; } = DateTime.UtcNow;
+    public int Charges { get; private set; }
+    public int Discharged { get; private set; }
+    public double FullCycles => Discharged / 100.0;
 
-    History(string file, bool load)
+    // The mouse keeps the original history.csv, so history recorded by version 1.0 carries over.
+    public History(string key) : this(Path.Combine(Dir, key == "mouse" ? "history.csv" : $"history-{key}.csv"), Path.Combine(Dir, $"stats-{key}.txt"), true) { }
+
+    History(string file, string statsFile, bool load)
     {
         this.file = file;
+        this.statsFile = statsFile;
         Points = load ? Load(file) : new();
+        if (load) LoadStats();
     }
 
-    public static History InMemory(IEnumerable<Point> pts) { var h = new History("", false); h.Points.AddRange(pts); return h; }
+    void LoadStats()
+    {
+        try
+        {
+            var kv = File.ReadAllLines(statsFile).Select(l => l.Split('=', 2)).Where(p => p.Length == 2).ToDictionary(p => p[0], p => p[1]);
+            Since = new DateTime(long.Parse(kv["since"], CultureInfo.InvariantCulture), DateTimeKind.Utc);
+            Charges = int.Parse(kv["charges"], CultureInfo.InvariantCulture);
+            Discharged = int.Parse(kv["discharged"], CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            // first run with counters: start them from the history already recorded
+            if (Points.Count > 0) Since = Points[0].Utc;
+            for (int i = 1; i < Points.Count; i++) Count(Points[i - 1], Points[i]);
+        }
+    }
+
+    void Count(Point prev, Point p)
+    {
+        bool charged = (p.Charging && !prev.Charging) || (!prev.Charging && p.Pct - prev.Pct >= ChargeRise);
+        if (charged) Charges++;
+        else if (!p.Charging && p.Pct < prev.Pct) Discharged += prev.Pct - p.Pct;
+    }
+
+    void SaveStats()
+    {
+        try { File.WriteAllLines(statsFile, new[] { $"since={Since.Ticks}", $"charges={Charges}", $"discharged={Discharged}" }); }
+        catch { } // counters are a nice-to-have
+    }
+
+    public static History InMemory(IEnumerable<Point> pts) { var h = new History("", "", false); h.Points.AddRange(pts); return h; }
 
     static List<Point> Load(string file)
     {
@@ -58,8 +96,10 @@ sealed class History
         if (last != null && last.Pct == pct && last.Charging == charging && DateTime.UtcNow - last.Utc < TimeSpan.FromMinutes(10)) return;
         var p = new Point(DateTime.UtcNow, pct, charging, pendingActive);
         pendingActive = 0;
+        if (last != null) Count(last, p);
         Points.Add(p);
         if (file == "") return;
+        SaveStats();
         try
         {
             Directory.CreateDirectory(Dir);
