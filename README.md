@@ -1,4 +1,4 @@
-# BatteryTray
+# <img src="docs/icon.png" width="36" align="top" alt=""> BatteryTray
 
 See the battery level of your wireless devices at a glance, including mice, keyboards, headphones and controllers: on the **Windows** taskbar, in the **macOS** menu bar, or in the **Linux** system tray. It learns how long each battery really lasts from the way you use it.
 
@@ -28,7 +28,7 @@ Hover a device for its card:
 
 - **Taskbar strip** (default): every device as an icon and percentage next to the clock. **Drag** a device left or right to reorder; the order is remembered.
 - **Notification-area icons:** right-click → **Show as notification-area icons**. Each device gets its own tray icon, which Windows lets you drag onto the taskbar or into the hidden-icons area (the ^ arrow). Hover an icon for the same card.
-- **Right-click** for each device's status and last full charge, Refresh, and Exit.
+- **Right-click** for each device's status and last full charge, **Start with Windows**, Refresh, and Exit.
 
 ## Supported devices
 
@@ -56,7 +56,9 @@ Get the latest files from the [**Releases**](../../releases/latest) page:
 
 1. Unzip `BatteryTray-Windows-x64.zip` to a folder you will keep, for example `%LOCALAPPDATA%\Programs\BatteryTray`.
 2. Double-click `BatteryTray.exe`. If Windows shows *"Windows protected your PC"*, click **More info → Run anyway** (the app is not code-signed).
-3. To start it with Windows: press **Win + R**, type `shell:startup`, press Enter, and put a shortcut to `BatteryTray.exe` in that folder.
+3. Right-click the battery strip → **Start with Windows**.
+
+BatteryTray adds itself to the Start menu on first run, so you can find it later by searching for **BatteryTray**.
 
 ### Linux (Ubuntu, Linux Mint, Fedora and other apt/dnf distributions)
 
@@ -113,7 +115,7 @@ BatteryTray works entirely offline. It never connects to the internet, and its h
 
 ## Uninstall
 
-- **Windows:** right-click the strip → Exit, then delete the folder and the shortcut in `shell:startup`.
+- **Windows:** right-click the strip → untick **Start with Windows** → Exit, then delete the folder and the *BatteryTray* shortcut in the Start menu (right-click it → Open file location).
 - **Linux:** `bash install-linux.sh --uninstall`
 - **macOS:** `bash install-macos.sh --uninstall`
 

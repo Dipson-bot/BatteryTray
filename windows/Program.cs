@@ -28,6 +28,7 @@ static class Program
         Application.ThreadException += (_, e) => // log instead of a crash dialog behind the taskbar
             File.AppendAllText(Path.Combine(Path.GetTempPath(), "BatteryTray-errors.log"), $"{DateTime.Now}: {e.Exception}\n");
         Settings.Load();
+        Shortcuts.Ensure();
         card = new Card();
         menu = BuildMenu();
         strip = new Strip(card, menu);
@@ -62,6 +63,7 @@ static class Program
             if (list.Count == 0) m.Items.Add(new ToolStripMenuItem("No battery devices connected") { Enabled = false });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("Show as notification-area icons", null, (_, _) => SetTrayMode(!Settings.TrayIcons)) { Checked = Settings.TrayIcons });
+            m.Items.Add(new ToolStripMenuItem("Start with Windows", null, (_, _) => Shortcuts.SetStartup(!Shortcuts.StartsWithWindows)) { Checked = Shortcuts.StartsWithWindows });
             if (tray == null && list.Count > 1) m.Items.Add(new ToolStripMenuItem("Tip: drag a device to move it") { Enabled = false });
             m.Items.Add("Refresh", null, async (_, _) => await Update());
             m.Items.Add("Exit", null, (_, _) => { strip.Remove(); tray?.Dispose(); Application.Exit(); });

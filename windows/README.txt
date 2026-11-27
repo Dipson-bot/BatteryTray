@@ -8,7 +8,8 @@ and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiv
   Hover        a device's card: level, time left, how long a full charge lasts,
                12-hour history with a 12-hour forecast, last full charge
   Drag         a device left or right to reorder (remembered)
-  Right-click  each device's status, "Show as notification-area icons", Refresh, Exit
+  Right-click  each device's status, "Show as notification-area icons",
+               "Start with Windows", Refresh, Exit
 
   Notification-area icons: one tray icon per device, which you can drag onto the
   taskbar or into the hidden-icons area (the ^ arrow). Turn off the same way.
@@ -17,12 +18,14 @@ Install
   1. Unzip this folder somewhere permanent, e.g. %LOCALAPPDATA%\Programs\BatteryTray
   2. Double-click BatteryTray.exe. If Windows says "Windows protected your PC"
      (the app is not signed), click More info > Run anyway.
-  3. Start it with Windows: press Win+R, type shell:startup, press Enter, and put a
-     shortcut to BatteryTray.exe in the folder that opens.
+  3. Right-click the battery strip > Start with Windows.
+  BatteryTray adds itself to the Start menu on first run: search "BatteryTray" to
+  find it later.
   No .NET install needed: it is included.
 
 Uninstall
-  Right-click the strip > Exit, delete the folder and the shortcut in shell:startup.
+  Right-click the strip > untick Start with Windows > Exit, then delete the folder
+  and the BatteryTray shortcut in the Start menu.
   Optional: delete %LOCALAPPDATA%\BatteryTray (history and settings).
 
 How the estimates work
