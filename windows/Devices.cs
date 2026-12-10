@@ -78,13 +78,28 @@ static class Readers
             foreach (var d in all)
             {
                 if (!d.Properties.TryGetValue(BattKey, out var b) || b is not byte pct || pct > 100) continue;
-                if (!d.Properties.TryGetValue(ConnKey, out var c) || c is not true) continue;
                 var addr = Regex.Match(d.Id, @"(?:Dev_|&|_)([0-9A-Fa-f]{12})(?:_|\\|$)").Groups[1].Value.ToLowerInvariant();
+                bool classic = d.Id.StartsWith("BTHENUM", StringComparison.OrdinalIgnoreCase);
+                bool connected = d.Properties.TryGetValue(ConnKey, out var c) && c is true;
+                // classic hands-free entries (earbuds, headsets) keep "connected" false even while connected:
+                // ask the Bluetooth API for the device's real state instead
+                if (!connected && classic && addr != "") connected = await ClassicConnected(addr);
+                if (!connected) continue;
                 if (addr == "") addr = Regex.Replace(d.Name.ToLowerInvariant(), "[^a-z0-9]", "");
-                found.TryAdd(addr, new Bt(addr, d.Name.Trim(), pct, d.Id.StartsWith("BTHENUM", StringComparison.OrdinalIgnoreCase)));
+                found.TryAdd(addr, new Bt(addr, d.Name.Trim(), pct, classic));
             }
         }
         return found.Values.ToList();
+    }
+
+    static async Task<bool> ClassicConnected(string address)
+    {
+        try
+        {
+            using var dev = await BluetoothDevice.FromBluetoothAddressAsync(Convert.ToUInt64(address, 16));
+            return dev?.ConnectionStatus == BluetoothConnectionStatus.Connected;
+        }
+        catch { return false; } // radio off or device gone
     }
 
     // Bluetooth address of a paired device by name, connected or not (12 hex digits), or "".
