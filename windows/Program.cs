@@ -279,6 +279,16 @@ static class Program
         // steps: 100 -> 80 after 2 days, then stuck at 80 for 3 more: 20% per 48 h, not per 120 h
         var steps = new List<History.Point> { new(now.AddDays(-5), 100, false), new(now.AddDays(-3), 80, false), new(now, 80, false) };
         if (History.DrainPerHour(steps) is not double st || Math.Abs(st - 20 / 48.0) > 0.001) throw new Exception($"steps failed {History.DrainPerHour(steps)}");
+        // levels flipping between two steps (earbuds in 10% steps): no charges, 10% used once
+        var flip = new List<History.Point>();
+        for (int i = 0; i < 6; i++) flip.Add(new(now.AddMinutes(-60 + i * 10), i % 2 == 0 ? 60 : 50, false));
+        if (History.CountAll(flip) != (0, 10)) throw new Exception($"flip count failed {History.CountAll(flip)}");
+        if (History.Stretches(flip).Count != 1) throw new Exception("flip split the discharge");
+        // a real charge in 10% steps: 60 50 40 then 100 counts once; 1%-step device: 80 -> 79 -> 95 counts once
+        var real = new List<History.Point> { new(now.AddHours(-3), 60, false), new(now.AddHours(-2), 50, false), new(now.AddHours(-1), 40, false), new(now, 100, false) };
+        if (History.CountAll(real) != (1, 20)) throw new Exception($"step charge failed {History.CountAll(real)}");
+        var fine = new List<History.Point> { new(now.AddHours(-2), 80, false), new(now.AddHours(-1), 79, false), new(now, 95, false) };
+        if (History.CountAll(fine) != (1, 1)) throw new Exception($"fine charge failed {History.CountAll(fine)}");
         // device kinds and names from Bluetooth
         if (Device.Guess("BT5.0 KB", false) != Kind.Keyboard || Device.Guess("BT Mouse", false) != Kind.Mouse
             || Device.Guess("Pixel Buds Pro", false) != Kind.Headset || Device.Guess("Xbox Wireless Controller", false) != Kind.Gamepad

@@ -12,9 +12,9 @@ Open **BatteryTray** from the Start menu (or click a device on the taskbar) for 
 
 Hover a device on the taskbar for a quick card:
 
-| Dark | Light |
-|---|---|
-| ![Mouse card, dark](docs/card-mouse-dark.png) | ![Keyboard card, light](docs/card-keyboard-light.png) |
+| Mouse (2.4 GHz) | Keyboard (Bluetooth) | Earbuds (Bluetooth) |
+|---|---|---|
+| ![Mouse card, dark](docs/card-mouse-dark.png) | ![Keyboard card, light](docs/card-keyboard-light.png) | ![Earbuds card, dark](docs/card-headset-dark.png) |
 
 *Screenshots taken from the app on Windows 11. A new device shows "Learning…" until its battery has dropped for a while; then the tiles show time left and how long a full charge lasts. The macOS and Linux window shows the same information.*
 

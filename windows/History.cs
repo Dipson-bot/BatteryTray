@@ -6,8 +6,21 @@ sealed class History
 {
     public record Point(DateTime Utc, int Pct, bool Charging, int ActiveSec = 0);
 
-    // A rise this big (or the charging flag) means the device was charged; smaller rises are reading noise.
+    // A rise of at least this much (or the charging flag) means the device was charged; smaller rises are
+    // reading noise. Devices that report in steps (10%, 20%...) flip between two levels, so a charge must also
+    // be at least two of the device's own steps.
     const int ChargeRise = 5;
+
+    // The device's step: the smallest change seen between two readings (1 for devices that report every percent).
+    public static int Step(IReadOnlyList<Point> pts)
+    {
+        int step = int.MaxValue;
+        for (int i = 1; i < pts.Count; i++)
+            if (pts[i].Pct != pts[i - 1].Pct) step = Math.Min(step, Math.Abs(pts[i].Pct - pts[i - 1].Pct));
+        return step == int.MaxValue ? 1 : step;
+    }
+
+    public static int RiseFor(IReadOnlyList<Point> pts) => Math.Max(ChargeRise, 2 * Step(pts));
 
     // One discharge stretch: from a charge down to the next charge (or now). Reached = the first point at the
     // final level: devices that report in steps (100, 80, 60...) sit on a level for days, so the drain is
@@ -29,6 +42,7 @@ sealed class History
     public int Charges { get; private set; }
     public int Discharged { get; private set; }
     public double FullCycles => Discharged / 100.0;
+    int low = -1; // lowest level since the last charge: only new lows count as used, so flipping levels count once
 
     // The mouse keeps the original history.csv, so history recorded by version 1.0 carries over.
     public History(string key) : this(Path.Combine(Dir, key == "mouse" ? "history.csv" : $"history-{key}.csv"), Path.Combine(Dir, $"stats-{key}.txt"), true) { }
@@ -49,26 +63,47 @@ sealed class History
             Since = new DateTime(long.Parse(kv["since"], CultureInfo.InvariantCulture), DateTimeKind.Utc);
             Charges = int.Parse(kv["charges"], CultureInfo.InvariantCulture);
             Discharged = int.Parse(kv["discharged"], CultureInfo.InvariantCulture);
+            low = kv.TryGetValue("low", out var l) ? int.Parse(l, CultureInfo.InvariantCulture) : -1;
+            // counters from version 1.3.1 and older counted flips between two levels; recount them when the whole
+            // tracked history is still on disk (otherwise keep them: older readings are gone)
+            if (!kv.ContainsKey("v") && Points.Count > 0 && Points[0].Utc <= Since.AddSeconds(1)) Recount();
         }
-        catch
-        {
-            // first run with counters: start them from the history already recorded
-            if (Points.Count > 0) Since = Points[0].Utc;
-            for (int i = 1; i < Points.Count; i++) Count(Points[i - 1], Points[i]);
-        }
+        catch { Recount(); } // first run with counters: start them from the history already recorded
     }
 
-    void Count(Point prev, Point p)
+    void Recount()
     {
-        bool charged = (p.Charging && !prev.Charging) || (!prev.Charging && p.Pct - prev.Pct >= ChargeRise);
-        if (charged) Charges++;
-        else if (!p.Charging && p.Pct < prev.Pct) Discharged += prev.Pct - p.Pct;
+        Charges = Discharged = 0;
+        low = -1;
+        if (Points.Count > 0) Since = Points[0].Utc;
+        for (int i = 1; i < Points.Count; i++) Count(Points.Take(i).ToList(), Points[i]);
+        if (Points.Count > 0 && statsFile != "") SaveStats();
+    }
+
+    // prev = the readings before p (oldest first)
+    void Count(IReadOnlyList<Point> prev, Point p)
+    {
+        var last = prev[^1];
+        if (low < 0) low = prev.Min(x => x.Pct);
+        bool charged = (p.Charging && !last.Charging) || (!last.Charging && p.Pct - low >= RiseFor(prev.Append(p).ToList()));
+        if (charged) { Charges++; low = p.Pct; }
+        else if (!p.Charging && p.Pct < low) { Discharged += low - p.Pct; low = p.Pct; }
+        else if (p.Charging) low = p.Pct;
     }
 
     void SaveStats()
     {
-        try { File.WriteAllLines(statsFile, new[] { $"since={Since.Ticks}", $"charges={Charges}", $"discharged={Discharged}" }); }
+        try { File.WriteAllLines(statsFile, new[] { "v=2", $"since={Since.Ticks}", $"charges={Charges}", $"discharged={Discharged}", $"low={low}" }); }
         catch { } // counters are a nice-to-have
+    }
+
+    // Counters for a list of readings, for the self-test.
+    public static (int charges, int discharged) CountAll(IReadOnlyList<Point> pts)
+    {
+        var h = new History("", "", false);
+        h.Points.AddRange(pts);
+        for (int i = 1; i < pts.Count; i++) h.Count(pts.Take(i).ToList(), pts[i]);
+        return (h.Charges, h.Discharged);
     }
 
     public static History InMemory(IEnumerable<Point> pts) { var h = new History("", "", false); h.Points.AddRange(pts); return h; }
@@ -96,7 +131,7 @@ sealed class History
         if (last != null && last.Pct == pct && last.Charging == charging && DateTime.UtcNow - last.Utc < TimeSpan.FromMinutes(10)) return;
         var p = new Point(DateTime.UtcNow, pct, charging, pendingActive);
         pendingActive = 0;
-        if (last != null) Count(last, p);
+        if (last != null) Count(Points, p);
         Points.Add(p);
         if (file == "") return;
         SaveStats();
@@ -119,10 +154,12 @@ sealed class History
     public static List<Stretch> Stretches(IReadOnlyList<Point> pts)
     {
         var r = new List<Stretch>();
-        int start = 0;
+        int start = 0, rise = RiseFor(pts), low = pts.Count > 0 ? pts[0].Pct : 0;
         for (int i = 1; i <= pts.Count; i++)
         {
-            bool charge = i < pts.Count && (pts[i].Charging || pts[i].Pct - pts[i - 1].Pct >= ChargeRise);
+            // a charge: the charging flag, or a rise of at least two steps above the lowest level since the last one
+            bool charge = i < pts.Count && (pts[i].Charging || pts[i].Pct - low >= rise);
+            if (i < pts.Count) low = charge ? pts[i].Pct : Math.Min(low, pts[i].Pct);
             if (i < pts.Count && !charge) continue;
             if (i - 1 > start)
             {

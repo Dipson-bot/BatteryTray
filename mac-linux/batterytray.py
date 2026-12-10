@@ -27,6 +27,17 @@ POLL_S = 20
 LOW = 15
 CHARGE_RISE = 5  # a rise this big (or the charging flag) means a charge; smaller rises are reading noise
 
+
+def step_of(pts):
+    """The device's step: the smallest change between two readings (1 for devices that report every percent)."""
+    diffs = [abs(b.pct - a.pct) for a, b in zip(pts, pts[1:]) if b.pct != a.pct]
+    return min(diffs) if diffs else 1
+
+
+def rise_for(pts):
+    """Devices in 10%/20% steps flip between two levels: a charge must be at least two of their steps."""
+    return max(CHARGE_RISE, 2 * step_of(pts))
+
 if sys.platform == "darwin":
     DATA_DIR = os.path.expanduser("~/Library/Application Support/BatteryTray")
 elif os.name == "nt":
@@ -248,6 +259,7 @@ class History:
         self.pending_active = 0  # seconds of use not yet written with a point
         # lifetime counters (not limited to the 7 days of points): charges seen, % discharged since tracking began
         self.since, self.charges, self.discharged = datetime.now(timezone.utc), 0, 0
+        self.low = -1  # lowest level since the last charge: only new lows count as used, so flipping levels count once
         if self.file:
             self.load_stats()
 
@@ -257,22 +269,41 @@ class History:
                 kv = dict(ln.strip().split("=", 1) for ln in f if "=" in ln)
             self.since = datetime.fromtimestamp((int(kv["since"]) - EPOCH_TICKS) / 1e7, timezone.utc)
             self.charges, self.discharged = int(kv["charges"]), int(kv["discharged"])
+            self.low = int(kv.get("low", -1))
+            # counters from older versions counted flips between two levels: recount when the whole history is here
+            if "v" not in kv and self.points and self.points[0].t <= self.since + timedelta(seconds=1):
+                self.recount()
         except (OSError, KeyError, ValueError):
-            if self.points:  # first run with counters: start them from the history already recorded
-                self.since = self.points[0].t
-            for a, b in zip(self.points, self.points[1:]):
-                self.count(a, b)
+            self.recount()  # first run with counters: start them from the history already recorded
+
+    def recount(self):
+        self.charges = self.discharged = 0
+        self.low = -1
+        if self.points:
+            self.since = self.points[0].t
+        for i in range(1, len(self.points)):
+            self.count(self.points[:i], self.points[i])
+        if self.points and self.stats_file:
+            self.save_stats()
 
     def count(self, prev, p):
-        if (p.charging and not prev.charging) or (not prev.charging and p.pct - prev.pct >= CHARGE_RISE):
+        """prev = the readings before p, oldest first."""
+        last = prev[-1]
+        if self.low < 0:
+            self.low = min(x.pct for x in prev)
+        if (p.charging and not last.charging) or (not last.charging and p.pct - self.low >= rise_for(prev + [p])):
             self.charges += 1
-        elif not p.charging and p.pct < prev.pct:
-            self.discharged += prev.pct - p.pct
+            self.low = p.pct
+        elif not p.charging and p.pct < self.low:
+            self.discharged += self.low - p.pct
+            self.low = p.pct
+        elif p.charging:
+            self.low = p.pct
 
     def save_stats(self):
         try:
             with open(self.stats_file, "w", encoding="utf-8") as f:
-                f.write(f"since={ticks(self.since)}\ncharges={self.charges}\ndischarged={self.discharged}\n")
+                f.write(f"v=2\nsince={ticks(self.since)}\ncharges={self.charges}\ndischarged={self.discharged}\nlow={self.low}\n")
         except OSError:
             pass
 
@@ -301,7 +332,7 @@ class History:
         p = Point(now, pct, charging, self.pending_active)
         self.pending_active = 0
         if last:
-            self.count(last, p)
+            self.count(self.points, p)
         self.points.append(p)
         if not self.file:
             return
@@ -325,8 +356,12 @@ def stretches(pts):
     reached = first point at the final level: devices that report in steps (100, 80, 60...) sit on a level for
     days, so the drain is measured up to when the level was reached, not up to now."""
     out, start = [], 0
+    rise, low = rise_for(pts), (pts[0].pct if pts else 0)
     for i in range(1, len(pts) + 1):
-        charge = i < len(pts) and (pts[i].charging or pts[i].pct - pts[i - 1].pct >= CHARGE_RISE)
+        # a charge: the charging flag, or a rise of at least two steps above the lowest level since the last one
+        charge = i < len(pts) and (pts[i].charging or pts[i].pct - low >= rise)
+        if i < len(pts):
+            low = pts[i].pct if charge else min(low, pts[i].pct)
         if i < len(pts) and not charge:
             continue
         if i - 1 > start:
@@ -808,11 +843,14 @@ def self_test():
     assert abs(per_use - 5) < 0.01 and abs(per_hour - 60 / 72) < 0.01
     a, b, u = last_full_cycle(cyc)
     assert (a.pct, b.pct, round(u)) == (100, 40, 12)
-    hc = History(points=[Point(now - timedelta(hours=3), 90, False), Point(now - timedelta(hours=2), 80, False),
-                         Point(now - timedelta(hours=1), 100, True), Point(now, 95, False)])
-    for a_, b_ in zip(hc.points, hc.points[1:]):
-        hc.count(a_, b_)
-    assert (hc.charges, hc.discharged) == (1, 15), (hc.charges, hc.discharged)
+    def counts(levels, charging=()):
+        h = History(points=[Point(now - timedelta(hours=len(levels) - i), v, i in charging) for i, v in enumerate(levels)])
+        h.recount()
+        return h.charges, h.discharged
+    assert counts([90, 80, 100, 95], charging=(2,)) == (1, 15), counts([90, 80, 100, 95], charging=(2,))
+    assert counts([60, 50, 60, 50, 60, 50]) == (0, 10), counts([60, 50, 60, 50, 60, 50])  # 10% steps flipping
+    assert len(stretches([Point(now - timedelta(minutes=60 - i * 10), 60 if i % 2 == 0 else 50, False) for i in range(6)])) == 1
+    assert counts([60, 50, 40, 100]) == (1, 20) and counts([80, 79, 95]) == (1, 1)
     noisy = [Point(now - timedelta(hours=3), 85, False), Point(now - timedelta(hours=2), 83, False),
              Point(now - timedelta(hours=1), 85, False), Point(now, 82, False)]
     assert abs(rates(noisy)[1] - 1) < 0.01
