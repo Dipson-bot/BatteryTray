@@ -16,6 +16,7 @@ static class Program
     static ContextMenuStrip menu = null!;
     static Dashboard dashboard = null!;
     static DateTime lastPoll = DateTime.UtcNow;
+    static List<Readers.Quiet> quiet = new(); // connected Bluetooth devices that give no battery level
     static bool readingSpecs;
 
     [STAThread]
@@ -37,7 +38,7 @@ static class Program
         Settings.Load();
         Shortcuts.Ensure();
         card = new Card();
-        dashboard = new Dashboard { Devices = () => Settings.Sort(devices.Values) };
+        dashboard = new Dashboard { Devices = () => Settings.Sort(devices.Values), Quiet = () => quiet };
         var ui = new Control();
         ui.CreateControl();
         new Thread(() => { while (open.WaitOne()) ui.BeginInvoke(() => OpenDashboard(null)); }) { IsBackground = true }.Start();
@@ -80,7 +81,8 @@ static class Program
                 item.DropDownItems.Add(new ToolStripMenuItem("Open in BatteryTray", null, (_, _) => OpenDashboard(dev)));
                 m.Items.Add(item);
             }
-            if (list.Count == 0) m.Items.Add(new ToolStripMenuItem("No battery devices connected") { Enabled = false });
+            foreach (var qd in quiet) m.Items.Add(new ToolStripMenuItem($"{qd.Name}: connected, no battery level", null, (_, _) => OpenDashboard(null)));
+            if (list.Count == 0 && quiet.Count == 0) m.Items.Add(new ToolStripMenuItem("No battery devices connected") { Enabled = false });
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("All devices in the tray (^)", null, (_, _) => SetTrayMode(!AllInTray)) { Checked = AllInTray });
             m.Items.Add(new ToolStripMenuItem("Start with Windows", null, (_, _) => Shortcuts.SetStartup(!Shortcuts.StartsWithWindows)) { Checked = Shortcuts.StartsWithWindows });
@@ -134,6 +136,7 @@ static class Program
         int since = (int)Math.Min(60, (nowUtc - lastPoll).TotalSeconds);
         lastPoll = nowUtc;
         Apply(dongle, bt, since, record: true);
+        quiet = await Readers.ConnectedWithoutBattery(bt.Select(b => b.Address).Concat(devices.Values.Select(d => d.Address)).Where(a => a != ""));
         Show();
         await ReadSpecs(TimeSpan.FromMinutes(dashboard.Visible ? 1 : 30));
     }

@@ -92,6 +92,28 @@ static class Readers
         return found.Values.ToList();
     }
 
+    public record Quiet(string Address, string Name);
+
+    // Connected Bluetooth devices that give Windows no battery level (e.g. keyboards in their Bluetooth 3.0 mode),
+    // so the window can say why they are missing instead of looking empty.
+    public static async Task<List<Quiet>> ConnectedWithoutBattery(IEnumerable<string> withBattery)
+    {
+        var skip = withBattery.ToHashSet();
+        var r = new List<Quiet>();
+        foreach (var aqs in new[] { "System.Devices.DeviceInstanceId:~<\"BTHLE\\DEV_\"", "System.Devices.DeviceInstanceId:~<\"BTHENUM\\DEV_\"" })
+        {
+            var all = await DeviceInformation.FindAllAsync(aqs, new[] { ConnKey }, DeviceInformationKind.Device);
+            foreach (var d in all)
+            {
+                if (!d.Properties.TryGetValue(ConnKey, out var c) || c is not true) continue;
+                var addr = Regex.Match(d.Id, @"DEV_([0-9A-Fa-f]{12})", RegexOptions.IgnoreCase).Groups[1].Value.ToLowerInvariant();
+                if (addr == "" || skip.Contains(addr) || r.Any(q => q.Address == addr)) continue;
+                r.Add(new Quiet(addr, d.Name.Trim()));
+            }
+        }
+        return r;
+    }
+
     static async Task<bool> ClassicConnected(string address)
     {
         try

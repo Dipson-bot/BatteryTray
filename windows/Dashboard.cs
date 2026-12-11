@@ -11,6 +11,7 @@ sealed class Dashboard : Form
 {
     public const int W = 1000, H = 780;
     public Func<List<Device>> Devices = () => new();
+    public Func<List<Readers.Quiet>> Quiet = () => new(); // connected, but no battery level
     string? selected;
     int rangeHours = 24;
     readonly List<(RectangleF r, Action act)> hits = new();
@@ -92,8 +93,12 @@ sealed class Dashboard : Form
         g.Clear(bg);
 
         var devs = Devices();
-        var dev = devs.FirstOrDefault(d => d.Key == selected) ?? devs.FirstOrDefault();
-        selected = dev?.Key;
+        var quiet = Quiet();
+        bool quietSel = selected?.StartsWith("quiet-") == true;
+        var dev = quietSel ? null : devs.FirstOrDefault(d => d.Key == selected) ?? devs.FirstOrDefault();
+        var q = quietSel ? quiet.FirstOrDefault(x => "quiet-" + x.Address == selected) : null;
+        if (dev == null && q == null) { dev = devs.FirstOrDefault(); q = dev == null ? quiet.FirstOrDefault() : null; }
+        selected = dev?.Key ?? (q != null ? "quiet-" + q.Address : null);
 
         // ---- sidebar ----
         float sw = P(280);
@@ -101,7 +106,7 @@ sealed class Dashboard : Form
         using (var logo = Icon.ExtractAssociatedIcon(Environment.ProcessPath!))
             if (logo != null) g.DrawImage(logo.ToBitmap(), new RectangleF(P(22), P(22), P(28), P(28)));
         g.DrawString("BatteryTray", title, fgB, P(58), P(22), fmt);
-        g.DrawString("DEVICES", caps, dimB, P(24), P(76), fmt);
+        if (devs.Count > 0 || quiet.Count == 0) g.DrawString("DEVICES", caps, dimB, P(24), P(76), fmt);
         float y = P(98);
         foreach (var d in devs)
         {
@@ -128,7 +133,31 @@ sealed class Dashboard : Form
             hits.Add((row, () => selected = key));
             y += P(68);
         }
-        if (devs.Count == 0) g.DrawString("No battery devices connected", body, dimB, P(24), y, fmt);
+        if (quiet.Count > 0)
+        {
+            // connected devices that give no battery level: listed so the window never looks wrongly empty
+            y = devs.Count == 0 ? P(76) : y + P(8); // takes the DEVICES heading's place when there are none
+            g.DrawString("CONNECTED, NO BATTERY LEVEL", caps, dimB, P(24), y, fmt);
+            y += P(22);
+            foreach (var qd in quiet)
+            {
+                var row = new RectangleF(P(12), y, sw - P(24), P(52));
+                if (qd == q)
+                {
+                    using var sel = new SolidBrush(tile);
+                    using var path = Card.Round(row.X, row.Y, row.Width, row.Height, P(8));
+                    g.FillPath(sel, path);
+                }
+                var glyph = new Device { Key = "", Hist = History.InMemory(Array.Empty<History.Point>()), Kind = Device.Guess(qd.Name, false) }.Glyph;
+                Center(g, glyph, icons, dimB, new RectangleF(row.X + P(14), row.Y + P(8), P(36), P(36)));
+                g.DrawString(Fit(g, qd.Name, bodyB, row.Width - P(76)), bodyB, fgB, row.X + P(62), row.Y + P(8), fmt);
+                g.DrawString("no battery level", small, dimB, row.X + P(62), row.Y + P(28), fmt);
+                var key = "quiet-" + qd.Address;
+                hits.Add((row, () => selected = key));
+                y += P(56);
+            }
+        }
+        if (devs.Count == 0 && quiet.Count == 0) g.DrawString("No battery devices connected", body, dimB, P(24), y, fmt);
 
         // settings at the bottom of the sidebar
         float by = client.Height - P(142);
@@ -141,6 +170,30 @@ sealed class Dashboard : Form
             Toggle(g, P(24), by + P(84), Fit(g, $"{dev.Name} on the taskbar", body, sw - P(80)), !Settings.InTray(dev.Key), () => Program.MoveToTray(d0, !Settings.InTray(d0.Key)));
         }
 
+        if (q != null)
+        {
+            // why a connected device shows no battery, and how to get one
+            float qx = sw + P(32), qw = client.Width - qx - P(32), qy = P(32);
+            g.DrawString(q.Name, h1, fgB, qx, qy, fmt);
+            g.DrawString("Connected · no battery level", body, dimB, qx + P(1), qy + P(36), fmt);
+            qy += P(80);
+            var wrap = new StringFormat();
+            string addr = string.Join(":", Enumerable.Range(0, 6).Select(i => q.Address.Substring(i * 2, 2).ToUpperInvariant()));
+            foreach (var (head, text) in new[]
+            {
+                ("", $"{q.Name} is connected, but it does not tell Windows its battery level, so there is nothing to show. Windows' own Bluetooth panel shows no percentage for it either."),
+                ("Why", "Many keyboards and mice have two Bluetooth modes. In the older Bluetooth 3.0 mode they send no battery level; in Bluetooth 5.0 (Low Energy) mode they do. The same device often appears as \"BT3.0 …\" in one mode and \"BT5.0 …\" in the other."),
+                ("To see its battery", "Remove the device in Settings › Bluetooth & devices, switch it to its Bluetooth 5.0 / BLE channel (its manual says how, often a long press on a channel key), then add it again and choose the name that says 5.0 or BLE. BatteryTray shows it within 20 seconds."),
+                ("Bluetooth address", addr),
+            })
+            {
+                if (head != "") { g.DrawString(head, h2, fgB, qx, qy, fmt); qy += P(24); }
+                var sz = g.MeasureString(text, body, (int)qw, wrap);
+                g.DrawString(text, body, head == "Bluetooth address" ? fgB : dimB, new RectangleF(qx, qy, qw, sz.Height + P(4)), wrap);
+                qy += sz.Height + P(18);
+            }
+            return;
+        }
         if (dev == null) return;
 
         // ---- selected device (scrolls) ----

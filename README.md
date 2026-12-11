@@ -130,7 +130,7 @@ BatteryTray works entirely offline. It never connects to the internet, and its h
 
 | Problem | What to do |
 |---|---|
-| A device is missing | It must be connected and report a battery level. On Windows, check that *Settings → Bluetooth & devices* shows a battery for it. |
+| A device is missing | It must be connected and report a battery level. On Windows, a connected device without one is listed under *Connected, no battery level* in the window, with the reason. Many keyboards and mice report it only in their Bluetooth 5.0 (BLE) mode, not in Bluetooth 3.0 mode: re-pair them choosing the "5.0" / BLE name. |
 | Shows a grey number | The device is asleep. Use it; the reading refreshes within 20 seconds. |
 | Linux: "Receiver found but not readable" | Run `bash install-linux.sh` again, then unplug and replug the receiver. |
 | Linux (GNOME): no icon | Turn on the AppIndicator extension (see Install). |
