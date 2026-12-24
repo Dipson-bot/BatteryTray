@@ -74,7 +74,7 @@ jobs:
           "$HOME/.local/share/batterytray/venv/bin/python" mac-linux/window_check.py --save
           bash mac-linux/install-linux.sh --uninstall
           X
-          xvfb-run -a dbus-run-session bash /tmp/run.sh
+          xvfb-run -a -s "-screen 0 1280x1024x24" dbus-run-session bash /tmp/run.sh
       - uses: actions/upload-artifact@v5
         if: always()
         with: { name: "window-${{ strategy.job-index }}", path: window.png, if-no-files-found: ignore }

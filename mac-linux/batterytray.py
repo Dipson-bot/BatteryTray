@@ -608,7 +608,7 @@ class Window:
     def __init__(self):
         import tkinter as tk
         import tkinter.font as tkfont
-        self.tk = tk
+        self.tk, self.tkfont = tk, tkfont
         self.root = tk.Tk()
         self.root.title("BatteryTray")
         self.root.geometry(f"{self.W}x{min(self.H, self.root.winfo_screenheight() - 80)}")
@@ -663,6 +663,15 @@ class Window:
     # drawing helpers
     def font(self, size, bold=False):
         return (self.family, size, "bold") if bold else (self.family, size)
+
+    def fit(self, text, font, room):
+        """The text, cut with an ellipsis when it is wider than the room for it (fonts differ between systems)."""
+        width = self.tkfont.Font(root=self.root, font=font).measure
+        if width(text) <= room:
+            return text
+        while text and width(text + "…") > room:
+            text = text[:-1]
+        return text.rstrip() + "…"
 
     def rrect(self, x0, y0, x1, y1, r, fill):
         r = min(r, (x1 - x0) / 2, (y1 - y0) / 2)
@@ -733,7 +742,7 @@ class Window:
             self.rrect(x0, y, x0 + 60, y + 60, 14, tint(acc))
             self.icon(dev.kind, x0 + 8, y + 8, 44, acc)
             c.create_text(x1, y + 2, text=f"{dev.pct}%", anchor="ne", fill=fg, font=self.font(36, True))
-            c.create_text(x0 + 76, y + 4, text=dev.name, anchor="nw", fill=fg, font=self.font(20, True))
+            c.create_text(x0 + 76, y + 4, text=self.fit(dev.name, self.font(20, True), cw - 200), anchor="nw", fill=fg, font=self.font(20, True))
             kind = "" if dev.name.lower() == KIND_NAMES[dev.kind].lower() else KIND_NAMES[dev.kind] + " · "
             c.create_text(x0 + 77, y + 38, text=f"{kind}{dev.via} · {state(dev)}", anchor="nw", fill=dim, font=self.font(11))
             y += 80
@@ -762,8 +771,8 @@ class Window:
                 tx = x0 + i * (tw + 12)
                 self.rrect(tx, y, tx + tw, y + 88, 10, tile)
                 c.create_text(tx + 14, y + 12, text=label, anchor="nw", fill=dim, font=self.font(9, True))
-                c.create_text(tx + 14, y + 30, text=v, anchor="nw", fill=fg, font=self.font(16, True))
-                c.create_text(tx + 14, y + 62, text=sub, anchor="nw", fill=dim, font=self.font(10))
+                c.create_text(tx + 14, y + 30, text=self.fit(v, self.font(16, True), tw - 24), anchor="nw", fill=fg, font=self.font(16, True))
+                c.create_text(tx + 14, y + 62, text=self.fit(sub, self.font(10), tw - 24), anchor="nw", fill=dim, font=self.font(10))
             y += 108
             c.create_text(x0, y, text="Battery history", anchor="nw", fill=fg, font=self.font(12, True))
             bx = x1
@@ -827,8 +836,8 @@ class Window:
                 c.create_text(cx, cy, text=head, anchor="nw", fill=fg, font=self.font(12, True))
                 cy += 28
                 for k, v in rows:
-                    c.create_text(cx, cy, text=k, anchor="nw", fill=dim, font=self.font(10))
-                    c.create_text(cx + col * .45 + 8, cy, text=v, anchor="nw", fill=fg, font=self.font(10), width=col * .55 - 8)
+                    c.create_text(cx, cy, text=self.fit(k, self.font(10), col * .5), anchor="nw", fill=dim, font=self.font(10))
+                    c.create_text(cx + col * .5 + 8, cy, text=self.fit(v, self.font(10), col * .5 - 8), anchor="nw", fill=fg, font=self.font(10))
                     cy += 23
                     c.create_line(cx, cy - 4, cx + col, cy - 4, fill=faint)
                 ends.append(cy)
@@ -847,8 +856,8 @@ class Window:
             self.rrect(26, y + 13, 62, y + 49, 9, tint(acc))
             self.icon(d.kind, 29, y + 16, 30, acc)
             c.create_text(sw - 26, y + 21, text=f"{d.pct}%", anchor="ne", fill=dim if d.asleep else fg, font=self.font(12, True))
-            c.create_text(74, y + 12, text=d.name, anchor="nw", fill=fg, font=self.font(11, True))
-            c.create_text(74, y + 33, text=f"{d.via} · {state(d)}", anchor="nw", fill=dim, font=self.font(10))
+            c.create_text(74, y + 12, text=self.fit(d.name, self.font(11, True), sw - 160), anchor="nw", fill=fg, font=self.font(11, True))
+            c.create_text(74, y + 33, text=self.fit(f"{d.via} · {state(d)}", self.font(10), sw - 152), anchor="nw", fill=dim, font=self.font(10))
             self.clicks.append(((12, y, sw - 12, y + 62, True), lambda k=d.key: setattr(self, "selected", k)))
             y += 68
         if not devs:

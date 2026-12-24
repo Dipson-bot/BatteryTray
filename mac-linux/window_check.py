@@ -6,7 +6,7 @@ b.DATA_DIR = tempfile.mkdtemp()  # never the real history
 b.query_dongle = lambda: (80, True, True)
 b.receiver_specs = lambda: [("Receiver", "sample")]
 b.query_system = lambda: [
-    {"key": "dev-1", "name": "Sample Keyboard", "kind": "keyboard", "pct": 53, "charging": False, "via": "Bluetooth", "specs": [("Model", "x")]},
+    {"key": "dev-1", "name": "Sample Wireless Keyboard", "kind": "keyboard", "pct": 53, "charging": False, "via": "Bluetooth", "specs": [("Model", "x")]},
     {"key": "dev-2", "name": "Sample Buds", "kind": "headset", "pct": 12, "charging": False, "via": "Bluetooth", "specs": []}]
 app = b.App()
 app.poll()  # records, like the tray icon
