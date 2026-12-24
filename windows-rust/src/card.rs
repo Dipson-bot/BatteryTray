@@ -92,21 +92,25 @@ pub fn level_bar(g: &G, pct: i32, n: i32, x: f32, y: f32, w: f32, h: f32, gap: f
 }
 
 /// The level over the last `back` hours up to `x_now`, then `ahead` hours of forecast at the learned rate.
-/// Gaps over 30 min mean the app or the device was off: those parts stay empty. Returns where "now" is.
+/// Gaps over 30 min mean the app or the device was off: only a thin dotted line crosses those. Returns where "now" is.
 pub fn chart(g: &G, d: &Device, color: Color, s: f32, (left, x_now, right): (f32, f32, f32), (top, bottom): (f32, f32), back: f64, ahead: f64) -> PointF {
     let now = now();
     let y = |p: f64| bottom - (bottom - top) * p.clamp(0.0, 100.0) as f32 / 100.0;
     let at = |t: Ticks, p: i32| pt(x_now + (hours(now, t) / back) as f32 * (x_now - left), y(p as f64));
     let recent: Vec<_> = d.hist.levels.iter().filter(|p| p.t >= now - (back * HOUR as f64) as Ticks).collect();
     let here = at(now, d.pct);
+    let mut before: Option<PointF> = None;
     for run in recent.chunk_by(|a, b| b.t - a.t <= HOUR / 2) {
         let mut line: Vec<PointF> = run.iter().map(|p| at(p.t, p.pct)).collect();
         if run.last().zip(recent.last()).is_some_and(|(a, b)| a.t == b.t && now - a.t <= HOUR / 2) { line.push(here) }
+        if let Some(p) = before { g.line(alpha(110, color), 1.0 * s, DashStyleDot, p, line[0]) }
         if line.len() > 1 { g.curve(color, 2.0 * s, &line, top, bottom) }
+        before = line.last().copied();
     }
-    if let (false, Some(rate)) = (d.charging, rates(&d.hist.levels).1) {
-        let t = ahead.min(d.pct as f64 / rate);
-        g.line(alpha(200, color), 2.0 * s, DashStyleDash, here, pt(x_now + (t / ahead) as f32 * (right - x_now), y(d.pct as f64 - rate * t)));
+    if let (false, Some(l)) = (d.charging, d.hist.learned()) {
+        let left = (l.left(d.pct) * l.pace.unwrap_or(1.0)).max(0.1);
+        let t = ahead.min(left);
+        g.line(alpha(200, color), 2.0 * s, DashStyleDash, here, pt(x_now + (t / ahead) as f32 * (right - x_now), y(d.pct as f64 * (1.0 - t / left))));
     }
     here
 }
@@ -124,9 +128,9 @@ fn draw(g: &G, d: &Device, s: f32, light: bool) {
     g.round(alpha(if light { 40 } else { 56 }, accent), pad, y, 40.0 * s, 40.0 * s, 10.0 * s);
     g.text_center(d.kind.glyph(), &glyph, accent, pad, y, 40.0 * s, 40.0 * s);
     let level = format!("{}%", d.pct);
-    let room = w - 60.0 * s - g.width(&level, &big);
+    let room = w - 56.0 * s - g.width(&level, &big);
     g.text(&g.fit(&d.name, &bold, room), &bold, fg, pad + 52.0 * s, y + 2.0 * s);
-    g.text(&d.subtitle(), &small, dim, pad + 52.0 * s, y + 22.0 * s);
+    g.text(&g.fit(&d.subtitle(), &small, room), &small, dim, pad + 52.0 * s, y + 22.0 * s);
     g.text_right(&level, &big, fg, pad + w, y - s);
     y += 56.0 * s;
     level_bar(g, d.pct, 10, pad, y, w, 8.0 * s, 4.0 * s, 3.0 * s, faint, accent);
@@ -139,7 +143,7 @@ fn draw(g: &G, d: &Device, s: f32, light: bool) {
         g.round(tile, x, y, tw, 58.0 * s, 8.0 * s);
         g.text(label, &tiny, dim, x + 10.0 * s, y + 8.0 * s);
         g.text(&g.fit(&v, &bold, tw - 20.0 * s), &bold, fg, x + 10.0 * s, y + 21.0 * s);
-        g.text(&g.fit(&sub, &small, tw - 20.0 * s), &small, dim, x + 10.0 * s, y + 40.0 * s);
+        g.text(&g.fit(&sub, &small, tw - 20.0 * s), &small, dim, x + 10.0 * s, y + 38.0 * s);
     }
     y += 70.0 * s;
 
@@ -167,29 +171,34 @@ fn draw(g: &G, d: &Device, s: f32, light: bool) {
 
 /// "Time left" and "Full charge", each as a value and a line under it.
 pub fn estimates(d: &Device) -> ((String, String), (String, String)) {
-    let (pct, learned) = (d.pct as f64, rates(&d.hist.levels));
-    let left = match learned {
+    let learned = d.hist.learned();
+    let left = match &learned {
         _ if d.charging => ("Charging".into(), if d.pct >= 100 { "full" } else { "" }.into()),
-        (Some(u), Some(r)) => (format!("{} of use", use_hours(pct / u)), format!("≈ {} from now", hours_text(pct / r))),
-        (_, Some(r)) => (hours_text(pct / r), "at your usual pace".into()),
-        _ => ("Learning…".into(), "after a 30 min drop".into()),
+        Some(l) => (format!("{} of use", use_hours(l.left(d.pct))), match l.pace.map(|p| hours_text(l.left(d.pct) * p)) {
+            None => "if used non-stop".into(),
+            Some(t) if l.sure() => format!("≈ {t} from now"),
+            Some(t) => format!("roughly {t}"),
+        }),
+        None => ("Learning…".into(), "after a 30 min drop".into()),
     };
-    let full = match learned {
-        (Some(u), Some(r)) => (format!("{} of use", use_hours(100.0 / u)), format!("≈ {} per charge", hours_text(100.0 / r))),
-        (_, Some(r)) => (hours_text(100.0 / r), "per full charge".into()),
-        _ => ("Learning…".into(), "improves every cycle".into()),
+    let full = match &learned {
+        Some(l) => (format!("{} of use", use_hours(l.full())), match l.pace {
+            Some(p) if l.sure() => format!("≈ {} per charge", hours_text(l.full() * p)),
+            _ => "rough, still learning".into(),
+        }),
+        None => ("Learning…".into(), "improves every cycle".into()),
     };
     (left, full)
 }
 
 pub fn last_cycle_text(d: &Device) -> String {
-    let Some(c) = last_full_cycle(&d.hist.levels) else { return "Full cycle: charge to 100% to measure one".into() };
+    let Some(c) = d.hist.last_full_cycle() else { return "Full cycle: charge to 100% to measure one".into() };
     let used = if c.use_hours > 0.0 { format!(", {} of use", use_hours(c.use_hours)) } else { String::new() };
-    format!("Last full charge: {}% → {}% in {}{used}", c.from.pct, c.to.pct, hours_text(c.hours()))
+    format!("Last full charge: {}% → {}% in {}{used}", c.from, c.to, hours_text(c.hours))
 }
 
 /// Hours of use stay hours; clock time turns into days from 48 h.
-pub fn use_hours(h: f64) -> String { if h >= 1.0 { format!("{h:.0} h") } else { format!("{:.0} min", h * 60.0) } }
+pub fn use_hours(h: f64) -> String { if h >= 1.0 { format!("{} h", short(h)) } else { format!("{:.0} min", h * 60.0) } }
 pub fn hours_text(h: f64) -> String { if h >= 48.0 { format!("{} days", short(h / 24.0)) } else { use_hours(h) } }
-/// One decimal, none when it is zero.
-pub fn short(v: f64) -> String { format!("{v:.1}").trim_end_matches(".0").into() }
+/// One decimal below 10, none when it is zero.
+pub fn short(v: f64) -> String { if v >= 9.95 { format!("{v:.0}") } else { format!("{v:.1}").trim_end_matches(".0").into() } }

@@ -13,13 +13,15 @@ less, blue = charging). Click it for every device:
   - time left (hours of use, ~days at your usual pace)
   - how long a full charge lasts
   - the last measured full charge
-  - Refresh, Quit
-It learns from use: each discharge refines "% per hour of use", averaged over all of
-them (7 days of history per device).
+  - Quick guide, Refresh, Quit
+It learns from use: how many hours each part of the battery lasts, averaged over all
+discharges (90 days of history per device). Until half of the battery has been measured
+the time left says "roughly"; one use from full to nearly empty gives good numbers.
 
 The window (tray menu > Open BatteryTray; Linux app menu or macOS Spotlight:
 "BatteryTray"): every device with time left, full charge, charges counted, full
 cycles, a 24 h / 3 day / 7 day history chart, battery life and device details.
+The first time it shows the Quick guide: how to use it, what works, what does not.
 
 Linux (Ubuntu, Linux Mint, Fedora; other apt/dnf distros)
   1. Unzip, open a terminal in the folder, run:   bash install-linux.sh

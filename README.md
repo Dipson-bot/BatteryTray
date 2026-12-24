@@ -4,6 +4,8 @@ See the battery level of your wireless devices at a glance, including mice, keyb
 
 ![BatteryTray on the Windows 11 taskbar: mouse 80%, keyboard 83%, next to the clock](docs/taskbar.png)
 
+The first time you open it, a short **Quick guide** explains how it works and which devices it supports; it stays one click away in the window.
+
 Open **BatteryTray** from the Start menu (or click a device on the taskbar) for the full window: every device, its learned estimates, how many times it was charged, its history and its details.
 
 ![The BatteryTray window: mouse at 80% with time left, full charge, charges, full cycles, battery history and device details](docs/window-mouse-dark.png)
@@ -35,9 +37,10 @@ Hover a device on the taskbar for a quick card:
 
 ### The window
 
-- **Devices** on the left, the selected one on the right: level, **time left**, how long a **full charge** lasts, how many times it was **charged** and how many **full cycles** it has used (counted since BatteryTray first saw it, beyond the 7-day history).
+- **Devices** on the left, the selected one on the right: level, **time left**, how long a **full charge** lasts, how many times it was **charged** and how many **full cycles** it has used (counted since BatteryTray first saw it, beyond the 90-day history).
 - **Battery history** for the last 24 hours, 3 days or 7 days, with a forecast at the learned rate.
 - **Battery life:** drain per hour of use and per day, the last full charge as measured, tracking start.
+- **Quick guide**, bottom left: how to use it, what works, what does not, and what to do when a device is missing.
 - **Device details:** whatever the device reports. For Bluetooth devices: address, connection type, manufacturer, model, firmware, vendor/product ID. For the 2.4 GHz receiver: receiver and mouse firmware, serial, paired mouse ID, polling rate, DPI step. On Linux: what UPower knows (vendor, model, serial, battery technology).
 - Closing the window keeps BatteryTray running in the background; opening it again shows the same window (never a second copy).
 
@@ -50,7 +53,7 @@ Each device can sit on the **taskbar strip** next to the clock, or be **hidden i
 - **Bring one back:** right-click → the device → **Show on the taskbar**, or its switch in the window.
 - **Hide all:** right-click → **All devices in the tray (^)**, or the switch in the window. New devices then start there too.
 - In the tray, Windows lets you drag an icon out onto the taskbar corner or back behind the ^ arrow, and remembers each device's place across sleeps, reconnects and restarts.
-- **Click** a device (strip or tray) to open the window on it; **hover** for its card; **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Refresh and Exit.
+- **Click** a device (strip or tray) to open the window on it; **hover** for its card; **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Quick guide, Refresh and Exit.
 
 ## Supported devices
 
@@ -69,7 +72,7 @@ Not sure which receiver you have?
 
 Get the latest files from the [**Releases**](../../releases/latest) page:
 
-- `BatteryTray-Windows-x64.zip`: Windows 10/11, ready to run, nothing else to install.
+- `BatteryTray-Windows-x64.zip`: Windows 10/11, one small program, ready to run, nothing else to install.
 - `BatteryTray-mac-linux.zip`: macOS and Linux, with an installer for each.
 
 ## Install
@@ -108,13 +111,22 @@ On macOS and Linux the menu bar / tray icon shows the **lowest** battery of all 
 ## How the estimates work
 
 - Every 20 seconds BatteryTray reads each device's level and whether it is in use (awake on the 2.4 GHz receiver, connected over Bluetooth).
-- Each reading is saved with the time and the minutes of use since the previous one; the last 7 days are kept, per device, on your computer.
-- Every discharge, from a charge down to the next charge, teaches it two rates per device: **% per hour of use** and **% per clock hour**. Both are averaged over all discharges, so the estimate improves with every cycle.
+- The readings are saved with the time and the minutes of use since the previous one; the last 90 days are kept, per device, on your computer.
+- Batteries and their gauges are not even: a mouse may show 80% for 13 hours of use and then drop from 30% to 5% in two. So it learns **how many hours of use each part of the battery lasts**, averaged over all discharges, and adds up the parts that are left. Time already spent on the current level counts too.
+- From how much you use the device per day it works out the calendar time.
 - The card shows **time left** (hours of use, and the calendar time at your usual pace), **how long a full charge lasts**, and the **last full charge as measured** (for example "100% → 12% in 6.5 days, 31 h of use").
 - It copes with imperfect batteries:
-  - small upticks caused by reading noise are ignored, and only a real charge starts a new cycle;
-  - devices that report in steps (100, 80, 60…) are measured up to the moment each level was reached, so a level that "sticks" for days does not distort the estimate.
-- Estimates appear once a battery has dropped for at least 30 minutes. For the best numbers, charge to 100% and use the device normally.
+  - levels that swing up and down are smoothed, and only a real charge starts a new cycle;
+  - a single wrong level right after a device connects is not shown;
+  - devices that report in steps (100, 80, 60…) are measured from the moment one level is reached to the next.
+
+**How accurate is it?**
+
+| When | What to expect |
+|---|---|
+| Until the battery has dropped during 30 minutes of use | "Learning…" |
+| First charge, less than half of the battery measured | A rough figure, marked *roughly* or *rough, still learning*. It can be off by half or more. |
+| After one use from full to nearly empty | A good estimate, as long as you use the device in a similar way. |
 
 The percentage itself comes from the device. Many devices estimate it from the battery voltage, so it may stay high for a long time and then fall faster near the end. BatteryTray shows what the device reports and learns from how it changes.
 
@@ -147,12 +159,12 @@ Your battery history is kept unless you delete the folder listed under Privacy.
 
 ## Build from source
 
-- **Windows** (needs the .NET 8 SDK):
+- **Windows** (needs [Rust](https://rustup.rs) with the MSVC build tools):
   ```powershell
-  cd windows
-  dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ..\dist\BatteryTray
+  cd windows-rust
+  cargo build --release
   ```
-  `BatteryTray.exe --test` runs the self-test; `BatteryTray.exe --snapshot <folder>` saves the strip, each device's card and the window as PNG images.
+  The program is `target\release\BatteryTray.exe`. `cargo test` runs the tests; `BatteryTray.exe --snapshot <folder>` saves the strip, each device's card, the window and the guide as PNG images.
 - **macOS / Linux:** `mac-linux/batterytray.py` is a single Python 3 file (needs `hidapi`, `pystray`, `pillow`, and Tkinter for the window). `python3 batterytray.py --window` opens the window; `--test` runs the self-test.
 
 ## License

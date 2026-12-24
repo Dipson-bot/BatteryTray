@@ -65,11 +65,12 @@ fn main() {
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         shortcuts::ensure();
+        let first_run = !settings::dir().join("settings.txt").exists();
         let Some(host) = win::create(w!("BatteryTray.Host"), host_proc, WS_POPUP, WS_EX_TOOLWINDOW, None) else { return };
         start(host, settings::Settings::load());
         SetTimer(Some(host), 1, 1000, None); // follows the taskbar and explorer restarts
         SetTimer(Some(host), 2, 50, None); // hover and dragging
-        if !args.iter().any(|a| a == shortcuts::BACKGROUND) { app().open_window(None) } // opened from the Start menu: show the window
+        if !args.iter().any(|a| a == shortcuts::BACKGROUND) { app().open_window(first_run.then_some(dashboard::GUIDE)) } // opened from the Start menu: show the window
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 { DispatchMessageW(&m); }
     }
@@ -146,6 +147,7 @@ impl App {
             if !d.kind_from_device { d.kind = kind }
             if let Some(a) = address { d.address = a } // the mouse keeps it for its details while on 2.4 GHz again
             if let Some(used) = used { d.hist.record(pct, charging, used) }
+            if !charging && used.is_some() { d.pct = d.hist.level().unwrap_or(pct) } // without wrong readings and swings
             seen.push(key);
         };
         let (mouse, others): (Vec<_>, Vec<_>) = bt.into_iter().partition(|b| b.name == BT_MOUSE);
@@ -268,6 +270,7 @@ impl App {
             add(m, "All devices in the tray (^)", check(self.all_in_tray()), Some(Do::AllInTray));
             add(m, "Start with Windows", check(shortcuts::starts_with_windows()), Some(Do::Startup));
             if any { add(m, "Tip: drag a device along the strip to reorder it, or onto the ^ to hide it", MF_STRING, None) }
+            add(m, "Quick guide", MF_STRING, Some(Do::Open(Some(dashboard::GUIDE.into()))));
             add(m, "Refresh", MF_STRING, Some(Do::Refresh));
             add(m, "Exit", MF_STRING, Some(Do::Exit));
             let _ = SetForegroundWindow(self.host); // so the menu closes when clicking elsewhere
@@ -313,7 +316,7 @@ extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(0)
 }
 
-/// --snapshot <folder>: reads the devices once (nothing recorded) and saves the strip, each card and the window as
+/// --snapshot <folder>: reads the devices once (nothing recorded) and saves the strip, each card, the window and the guide as
 /// PNGs at 2x for the README, in dark and light.
 fn snapshot(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -336,17 +339,22 @@ fn snapshot(dir: &std::path::Path) {
             out
         };
         plate(strip::draw(&devs.iter().collect::<Vec<_>>(), 2.0, light).0).save(&dir.join(format!("strip-{theme}.png")));
-        for d in devs.iter() {
-            let kind = format!("{:?}", d.kind).to_lowercase();
-            card::snapshot(d, 2.0, light).save(&dir.join(format!("card-{kind}-{theme}.png")));
-            *a.dash.selected.borrow_mut() = d.key.clone();
+        let window = |name: &str| {
             let mut h = dashboard::H * 2.0;
             for _ in 0..2 { // the first round measures: the whole window, no scrolling
                 let b = gfx::Bitmap::new(dashboard::W as i32 * 2, h as i32);
                 a.dash.draw(&b.graphics(), 2.0, (b.w as f32, b.h as f32), light, &view);
-                b.save(&dir.join(format!("window-{kind}-{theme}.png")));
+                b.save(&dir.join(format!("window-{name}-{theme}.png")));
                 h = h.max(a.dash.content.get());
             }
+        };
+        *a.dash.selected.borrow_mut() = dashboard::GUIDE.into();
+        window(dashboard::GUIDE);
+        for d in devs.iter() {
+            let kind = format!("{:?}", d.kind).to_lowercase();
+            card::snapshot(d, 2.0, light).save(&dir.join(format!("card-{kind}-{theme}.png")));
+            *a.dash.selected.borrow_mut() = d.key.clone();
+            window(&kind);
         }
     }
 }

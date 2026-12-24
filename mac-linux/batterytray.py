@@ -27,6 +27,8 @@ POLL_S = 20
 LOW = 15
 CHARGE_RISE = 10  # a rise this big (or the charging flag) means a charge; smaller rises are reading noise
 SETTLE = timedelta(minutes=30)
+JUMP = 10  # a reading this far from the last one waits for a second one that agrees
+KEEP = timedelta(days=90)  # long enough to see a few whole charges of a device that lasts weeks
 
 
 def step_of(pts):
@@ -35,34 +37,43 @@ def step_of(pts):
     return min(diffs) if diffs else 1
 
 
-def rise_for(pts):
-    """Devices in 10%/20% steps flip between two levels: a charge must be at least two of their steps."""
-    return max(CHARGE_RISE, 2 * step_of(pts))
+def rise_for(pts, levels):
+    """What counts as a charge for this device: at least two of its steps, and more for one whose readings swing a lot."""
+    step = step_of(pts)
+    swing = sorted(abs(p.pct - q.pct) for p, q in zip(pts, levels))
+    noise = min(25, 2 * swing[len(swing) * 95 // 100]) if swing and step < 5 else 0
+    return max(CHARGE_RISE, 2 * step, noise)
+
+
+def median_near(pts, i, window):
+    """The median level around reading i, weighted by how long each reading stood."""
+    gap = lambda k: (pts[k + 1].t - pts[k].t).total_seconds()
+    joined = lambda k: gap(k) <= 1800 and pts[k].charging == pts[k + 1].charging
+    a = b = i
+    while a > 0 and joined(a - 1) and pts[i].t - pts[a - 1].t <= window:
+        a -= 1
+    while b + 1 < len(pts) and joined(b) and pts[b + 1].t - pts[i].t <= window:
+        b += 1
+    near = sorted((pts[k].pct, max(1, min(600, gap(k))) if k + 1 < len(pts) else 20) for k in range(a, b + 1))
+    half, total = sum(w for _, w in near) / 2, 0
+    for pct, w in near:
+        total += w
+        if total >= half:
+            return pct
+
+
+def window_for(pts):
+    return timedelta(minutes=5) if step_of(pts) >= 5 else SETTLE
 
 
 def settled(pts):
     """The level the device really had at each reading: the median over the time around it. Some keyboards swing 10%
-    within seconds and some mice report a wrong level for a moment after connecting; learning from single readings
-    would see a charge in every swing. Devices with coarse steps only flip between neighbours and may drain within
-    an hour (earbuds), so they get a short window. Sessions (gaps over 30 min) are not mixed."""
-    window = timedelta(minutes=5) if step_of(pts) >= 5 else SETTLE
-    gaps = [(b.t - a.t).total_seconds() for a, b in zip(pts, pts[1:])]
-    weight = [max(1, min(600, g)) for g in gaps] + [20]
-    out = []
-    for i, p in enumerate(pts):
-        a = b = i
-        while a > 0 and gaps[a - 1] <= 1800 and p.t - pts[a - 1].t <= window:
-            a -= 1
-        while b + 1 < len(pts) and gaps[b] <= 1800 and pts[b + 1].t - p.t <= window:
-            b += 1
-        near = sorted((pts[k].pct, weight[k]) for k in range(a, b + 1))
-        half, total = sum(w for _, w in near) / 2, 0
-        for pct, w in near:
-            total += w
-            if total >= half:
-                break
-        out.append(Point(p.t, pct, p.charging, p.active))
-    return out
+    within seconds; learning from single readings would see a charge in every swing. Devices with coarse steps only
+    flip between neighbours and may drain within an hour (earbuds), so they get a short window. Sessions (gaps over
+    30 min) are not mixed."""
+    window = window_for(pts)
+    return [Point(p.t, median_near(pts, i, window), p.charging, p.active) for i, p in enumerate(pts)]
+
 
 if sys.platform == "darwin":
     DATA_DIR = os.path.expanduser("~/Library/Application Support/BatteryTray")
@@ -286,8 +297,9 @@ class History:
         self.file = history_file(key) if key else None
         self.stats_file = os.path.join(DATA_DIR, f"stats-{key}.txt") if key else None
         self.points = self.load() if points is None else points
+        self.doubt = False  # the last reading was far off and waits for a second one
         self.pending_active = 0  # seconds of use not yet written with a point
-        # lifetime counters (not limited to the 7 days of points): charges seen, % discharged since tracking began
+        # lifetime counters (not limited to the points kept): charges seen, % discharged since tracking began
         self.since, self.charges, self.discharged = datetime.now(timezone.utc), 0, 0
         self.low = -1  # lowest level since the last charge: only new lows count as used, so flipping levels count once
         self.counted = None  # readings up to here are in the counters; one is counted once those around it are known
@@ -313,10 +325,10 @@ class History:
     def settle(self):
         """Works out the settled levels (what everything is learned from) and counts the readings old enough to be sure of."""
         self.levels = settled(self.points)
+        self.rise = rise_for(self.points, self.levels)
         self.count_until(datetime.now(timezone.utc) - SETTLE)
 
     def count_until(self, end):
-        rise = rise_for(self.points)
         for i, p in enumerate(self.levels):
             if self.counted and p.t <= self.counted:
                 continue
@@ -324,7 +336,7 @@ class History:
                 break
             if self.low < 0:
                 self.low = p.pct
-            if not (i and self.levels[i - 1].charging) and (p.charging or p.pct - self.low >= rise):
+            if not (i and self.levels[i - 1].charging) and (p.charging or p.pct - self.low >= self.rise):
                 self.charges += 1
                 self.low = p.pct
             elif p.charging:
@@ -343,7 +355,7 @@ class History:
             pass
 
     def load(self):
-        cut = datetime.now(timezone.utc) - timedelta(days=7)
+        cut = datetime.now(timezone.utc) - KEEP
         pts = []
         try:
             with open(self.file, encoding="utf-8") as f:
@@ -362,6 +374,11 @@ class History:
         """One point per change, at least every 10 minutes."""
         now = datetime.now(timezone.utc)
         last = self.points[-1] if self.points else None
+        # some mice report a wrong level right after connecting: a jump counts once the next reading agrees
+        far = bool(last) and not charging and not last.charging and abs(last.pct - pct) >= JUMP
+        self.doubt = far and not self.doubt
+        if self.doubt:
+            return
         if last and last.pct == pct and last.charging == charging and now - last.t < timedelta(minutes=10):
             return
         p = Point(now, pct, charging, self.pending_active)
@@ -373,8 +390,8 @@ class History:
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
             self.save_stats()
-            cut = now - timedelta(days=7)
-            if len(self.points) == 1 or self.points[0].t < cut:  # rewrite now and then to drop old points
+            cut = now - KEEP
+            if len(self.points) == 1 or self.points[0].t < cut - timedelta(days=7):  # rewrite now and then to drop old points
                 self.points = [x for x in self.points if x.t >= cut]
                 self.levels = [x for x in self.levels if x.t >= cut]
                 with open(self.file, "w", encoding="utf-8") as f:
@@ -385,59 +402,112 @@ class History:
         except OSError:
             pass  # history is a nice-to-have; never stop the icon over it
 
+    def level(self):
+        """The level to show: the latest reading without the swings, None before the first one."""
+        if not self.points:
+            return None
+        last, now = self.points[-1], datetime.now(timezone.utc)
+        pts = [p for p in self.points[-200:] if p.t >= last.t - timedelta(hours=1)]
+        if now - last.t <= SETTLE:  # the last reading has stood since it was made
+            pts.append(Point(now, last.pct, last.charging))
+        return median_near(pts, len(pts) - 1, window_for(self.points))
 
-def stretches(pts):
-    """Discharge stretches split at every charge: (from, to, use_hours, ended_by_charge, reached, reached_use).
-    reached = first point at the final level: devices that report in steps (100, 80, 60...) sit on a level for
-    days, so the drain is measured up to when the level was reached, not up to now."""
-    out, start = [], 0
-    rise, low = rise_for(pts), (pts[0].pct if pts else 0)
-    for i in range(1, len(pts) + 1):
-        # a charge: the charging flag, or a rise of at least two steps above the lowest level since the last one
-        charge = i < len(pts) and (pts[i].charging or pts[i].pct - low >= rise)
-        if i < len(pts):
-            low = pts[i].pct if charge else min(low, pts[i].pct)
-        if i < len(pts) and not charge:
-            continue
-        if i - 1 > start:
-            reached = start + 1
-            while reached < i - 1 and pts[reached].pct != pts[i - 1].pct:
-                reached += 1
-            use = sum(pts[k].active for k in range(start + 1, i)) / 3600  # use between points belongs to the later one
-            reached_use = sum(pts[k].active for k in range(start + 1, reached + 1)) / 3600
-            out.append((pts[start], pts[i - 1], use, charge, pts[reached], reached_use))
-        start = i
-    return out
+    def learned(self):
+        return learn(self.levels, self.rise)
+
+    def last_full_cycle(self):
+        return last_full_cycle(self.levels, self.rise)
 
 
-def rates(pts):
-    """(% per hour of use, % per clock hour), averaged over all stretches >= 30 min with a drop."""
-    drop = hours = use = use_drop = 0.0
-    for a, b, _, _, reached, u in stretches(pts):
-        h, d = (reached.t - a.t).total_seconds() / 3600, a.pct - b.pct
-        if h >= 0.5 and d > 0:
-            drop += d
-            hours += h
-            if u >= 0.25:  # stretches recorded before use tracking have none
-                use_drop += d
-                use += u
-    return (use_drop / use if use else None), (drop / hours if hours else None)
+def stretches(pts, rise):
+    """Splits the levels at every charge (the charging flag, or a rise above the lowest level since the last one) into
+    discharges: (first position, last position, ended by a charge)."""
+    if not pts:
+        return []
+    out, start, low = [], 0, pts[0].pct
+    for i in range(1, len(pts)):
+        if pts[i].charging or pts[i].pct - low >= rise:
+            out.append((start, i - 1, True))
+            start, low = i, pts[i].pct
+        else:
+            low = min(low, pts[i].pct)
+    return out + [(start, len(pts) - 1, False)]
 
 
-def last_full_cycle(pts):
-    """Most recent measured cycle from >= 95% that ended in a charge, with a drop of at least 20%."""
-    for a, b, u, charged, _, _ in reversed(stretches(pts)):
-        if charged and a.pct >= 95 and a.pct - b.pct >= 20:
-            return a, b, u
+class Learned:
+    """How long this device's battery lasts, learned per percent: batteries and their gauges are not even (a mouse may
+    show 80% for 13 hours and drop from 30% to 5% in two)."""
+
+    def __init__(self, cost, sure, pace, step, at_level):
+        self.cost = cost  # hours of use from each percent to the one below
+        self.sure = sure  # at least half of the battery was measured; before that the estimate is rough
+        self.pace = pace  # clock hours per hour of use; None until a day has been tracked
+        self.step, self.at_level = step, at_level  # at_level = hours of use since the current level was reached
+
+    def full(self):
+        return sum(self.cost[1:])
+
+    def left(self, pct):
+        """Hours of use left. Time already spent on this level counts, up to where the next level is due."""
+        due = self.cost[max(0, pct - self.step) + 1:pct + 1]
+        return sum(self.cost[1:pct + 1]) - min(self.at_level, sum(due))
+
+
+def learn(levels, rise):
+    """None until the battery has dropped and half an hour of use was measured."""
+    # readings from before use was tracked have no use time: clock time stands in for it
+    used = sum(p.active for p in levels[1:]) / 3600
+    tracked = used >= 0.25
+    time_, times, total, drop, at_level = [0.0] * 101, [0.0] * 101, 0.0, 0.0, 0.0
+    for start, end, _ in stretches(levels, rise):
+        # the level never rises while discharging: readings that do are averaged with the ones before them
+        blocks, t = [], 0.0  # [level, weight, when it was reached]
+        for i in range(start, end + 1):
+            h = 0 if i == start else levels[i].active / 3600 if tracked else (levels[i].t - levels[i - 1].t).total_seconds() / 3600
+            t += h  # use between two readings belongs to the later one
+            blocks.append([levels[i].pct, max(h, 1e-6), t])
+            while len(blocks) > 1 and blocks[-2][0] <= blocks[-1][0] + 0.5:
+                level, weight, _ = blocks.pop()
+                a = blocks[-1]
+                a[0] = (a[0] * a[1] + level * weight) / (a[1] + weight)
+                a[1] += weight
+        for a, b in zip(blocks, blocks[1:]):  # from reaching one level to reaching the next
+            h, d = b[2] - a[2], a[0] - b[0]
+            total, drop = total + h, drop + d
+            for p in range(1, 101):
+                part = max(0.0, min(p, a[0]) - max(p - 1, b[0]))
+                time_[p] += part * h / d
+                times[p] += part
+        at_level = t - blocks[-1][2]
+    if drop <= 0 or total < 0.5:
+        return None
+    mean = total / drop
+    drops = sorted(a.pct - b.pct for a, b in zip(levels, levels[1:]) if a.pct > b.pct)
+    span = (levels[-1].t - levels[0].t).total_seconds() / 3600
+    return Learned([(time_[p] + 0.1 * mean) / (times[p] + 0.1) for p in range(101)],  # a little of the average evens out single measurements
+                   sum(x > 0 for x in times) >= 50, (max(1.0, span / used) if span >= 24 else None) if tracked else 1.0,
+                   drops[len(drops) // 2] if drops else 1, at_level)
+
+
+def last_full_cycle(levels, rise):
+    """The most recent charge that started near full and was used until the next one: (first, last, hours of use)."""
+    for a, b, charged in reversed(stretches(levels, rise)):
+        if charged and levels[a].pct >= 95 and levels[a].pct - levels[b].pct >= 20:
+            return levels[a], levels[b], sum(p.active for p in levels[a + 1:b + 1]) / 3600
     return None
 
 
+def short(v):
+    """One decimal below 10, none when it is zero."""
+    return f"{v:.0f}" if v >= 9.95 else f"{v:.1f}".removesuffix(".0")
+
+
 def fmt_hours(h):
-    return f"{h / 24:.1f} days".replace(".0 ", " ") if h >= 48 else f"{h:.0f} h" if h >= 1 else f"{h * 60:.0f} min"
+    return f"{short(h / 24)} days" if h >= 48 else fmt_use(h)
 
 
 def fmt_use(h):
-    return f"{h:.0f} h" if h >= 1 else f"{h * 60:.0f} min"  # hours of use stay hours
+    return f"{short(h)} h" if h >= 1 else f"{h * 60:.0f} min"  # hours of use stay hours
 
 
 # ---- devices and the tray icon ---------------------------------------------------------------------------
@@ -454,24 +524,28 @@ class Device:
         state = "charging" if self.charging else "asleep" if self.asleep else self.via
         kind = "" if self.name.lower() == KIND_NAMES[self.kind].lower() else f" ({KIND_NAMES[self.kind]})"
         out = [f"{self.name}{kind}: {self.pct}% · {state}"]
-        per_use, per_hour = rates(self.hist.levels)
-        if self.charging or self.asleep:
-            pass
-        elif per_use and per_hour:
-            out.append(f"Time left: {fmt_use(self.pct / per_use)} of use (~{fmt_hours(self.pct / per_hour)})")
-        elif per_hour:
-            out.append(f"Time left: about {fmt_hours(self.pct / per_hour)}")
-        else:
-            out.append("Time left: learning (after a 30 min drop)")
-        if per_use and per_hour:
-            out.append(f"Full charge: {fmt_use(100 / per_use)} of use (~{fmt_hours(100 / per_hour)})")
-        elif per_hour:
-            out.append(f"Full charge: about {fmt_hours(100 / per_hour)}")
-        c = last_full_cycle(self.hist.levels)
+        left, full = self.estimates()
+        if not self.charging and not self.asleep:
+            out.append("Time left: " + left[0] + f" ({left[1]})")
+        if self.hist.learned():
+            out.append("Full charge: " + full[0] + f" ({full[1]})")
+        c = self.hist.last_full_cycle()
         out.append("Last full charge: not measured yet (charge to 100%)" if c is None else
                    f"Last full charge: {c[0].pct}% → {c[1].pct}% in {fmt_hours((c[1].t - c[0].t).total_seconds() / 3600)}"
                    + (f", {fmt_use(c[2])} of use" if c[2] > 0 else ""))
         return out
+
+    def estimates(self):
+        """Time left and full charge, each as a value and a line under it (same words as the Windows version)."""
+        k = self.hist.learned()
+        if not k:
+            left, full = ("Learning…", "after a 30 min drop"), ("Learning…", "improves every cycle")
+        else:
+            h = k.left(self.pct)
+            left = f"{fmt_use(h)} of use", ("if used non-stop" if not k.pace else f"≈ {fmt_hours(h * k.pace)} from now" if k.sure
+                                               else f"roughly {fmt_hours(h * k.pace)}")
+            full = f"{fmt_use(k.full())} of use", f"≈ {fmt_hours(k.full() * k.pace)} per charge" if k.pace and k.sure else "rough, still learning"
+        return ("Charging", "") if self.charging else left, full
 
 
 class App:
@@ -494,6 +568,9 @@ class App:
         if self.record:
             d.hist.pending_active += since  # shortcut: awake (receiver) or connected (system) counts as in use
             d.hist.record(pct, charging)
+        fresh = d.hist.points and datetime.now(timezone.utc) - d.hist.points[-1].t < timedelta(minutes=11)  # the tray icon is running
+        if not charging and fresh:
+            d.pct = d.hist.level() or d.pct  # without wrong readings and swings
         seen.add(key)
 
     record = True  # the window polls with record = False: only the tray writes history
@@ -562,6 +639,7 @@ class App:
             items += [pystray.MenuItem(self.note, None, enabled=False), pystray.Menu.SEPARATOR]
         items.insert(0, pystray.MenuItem("Open BatteryTray", lambda: open_window(), default=True))
         items.insert(1, pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("Quick guide", lambda: open_window("--guide")))
         items.append(pystray.MenuItem("Refresh", lambda: threading.Thread(target=self.refresh, daemon=True).start()))
         items.append(pystray.MenuItem("Quit", lambda icon: icon.stop()))
         return items
@@ -590,9 +668,27 @@ class App:
 
 # ---- the BatteryTray window ------------------------------------------------------------------------------
 
-def open_window():
+GUIDE = "guide"  # selected like a device
+MAC = sys.platform == "darwin"
+GUIDE_TEXT = [
+    ("In the menu bar" if MAC else "In the system tray",
+     "The icon shows the lowest battery of all your devices, the one to charge first. Click it for every device, this window, Refresh and Quit."
+     + ("" if MAC else " No icon on Fedora or another GNOME desktop? Open the Extensions app, turn on \"AppIndicator and KStatusNotifierItem Support\", then log out and in.")),
+    ("What works", ("Every Bluetooth device that tells macOS its battery level: keyboards, mice, trackpads, headphones, controllers." if MAC else
+                    "Every wireless device whose battery Linux knows (UPower): most Bluetooth devices and many wireless receivers.")
+     + " Also a mouse on the HS6219 2.4 GHz receiver (USB ID 32C2:0027)."),
+    ("What does not work", "Other 2.4 GHz USB receivers that the system itself cannot read. If the device also has Bluetooth, connect it that way. Wired devices have no battery to show."),
+    ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE. "
+     + ("For the 2.4 GHz receiver, allow Input Monitoring for Python in System Settings, Privacy & Security, then choose Refresh in the menu." if MAC else
+        "For the 2.4 GHz receiver, unplug it and plug it in again once after installing.")),
+    ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray running, and it starts by itself when you sign in. Nothing is sent to the internet."),
+]
+
+
+def open_window(*args):
     """The window runs as its own process: tray icon and window each need the main thread on macOS."""
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--window"])
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--window", *args])
 
 
 def system_light():
@@ -612,7 +708,7 @@ class Window:
         self.root = tk.Tk()
         self.root.title("BatteryTray")
         self.root.geometry(f"{self.W}x{min(self.H, self.root.winfo_screenheight() - 80)}")
-        self.root.minsize(860, 520)
+        self.root.minsize(900, 520)
         self.light = system_light()
         fams = set(tkfont.families(self.root))
         self.family = next((f for f in ("Segoe UI", "SF Pro Text", "Helvetica Neue", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans") if f in fams), "TkDefaultFont")
@@ -620,14 +716,22 @@ class Window:
         self.c.pack(fill="both", expand=True)
         self.app = App()
         self.app.record = False
-        self.selected, self.range, self.scroll, self.content_h = None, 24, 0, 0
+        self.selected, self.range, self.scroll, self.content_h, self.side, self.side_h = None, 24, 0, 0, 0, 0
+        shown = os.path.join(DATA_DIR, "guide-shown")
+        if "--guide" in sys.argv or not os.path.exists(shown):  # the first time the window opens
+            self.selected = GUIDE
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                open(shown, "w").close()
+            except OSError:
+                pass
         self.receiver = []  # the 2.4 GHz receiver's details, shown with the mouse
         self.clicks = []
         self.c.bind("<Configure>", lambda e: self.draw())
         self.c.bind("<Button-1>", self.click)
-        self.c.bind("<MouseWheel>", lambda e: self.wheel(-e.delta if sys.platform == "darwin" else -e.delta / 2))
-        self.c.bind("<Button-4>", lambda e: self.wheel(-60))
-        self.c.bind("<Button-5>", lambda e: self.wheel(60))
+        self.c.bind("<MouseWheel>", lambda e: self.wheel(e, -e.delta if sys.platform == "darwin" else -e.delta / 2))
+        self.c.bind("<Button-4>", lambda e: self.wheel(e, -60))
+        self.c.bind("<Button-5>", lambda e: self.wheel(e, 60))
         self.busy = False
         self.refresh()
 
@@ -648,13 +752,19 @@ class Window:
             self.busy = False
             self.root.after(0, self.draw)
 
-    def wheel(self, dy):
-        self.scroll = max(0, min(self.scroll + dy, max(0, self.content_h - self.c.winfo_height())))
+    def wheel(self, e, dy):
+        if e.x < 280:
+            self.side += dy  # draw() keeps both within what there is to scroll
+        else:
+            self.scroll += dy
         self.draw()
+
+    def select(self, key):
+        self.selected, self.scroll = key, 0
 
     def click(self, e):
         for (x0, y0, x1, y1, side), act in self.clicks:
-            yy = e.y if side else e.y + self.scroll
+            yy = e.y + (self.side if side else self.scroll)
             if x0 <= e.x <= x1 and y0 <= yy <= y1:
                 act()
                 self.draw()
@@ -716,8 +826,12 @@ class Window:
         W, H = c.winfo_width(), c.winfo_height()
         c.configure(bg=bg)
         devs = self.app.ordered()
-        dev = next((d for d in devs if d.key == self.selected), devs[0] if devs else None)
-        self.selected = dev.key if dev else None
+        guide = self.selected == GUIDE or not devs
+        dev = None if guide else next((d for d in devs if d.key == self.selected), devs[0])
+        if dev:
+            self.selected = dev.key
+        self.scroll = max(0, min(self.scroll, self.content_h - H))
+        self.side = max(0, min(self.side, self.side_h - H))
 
         def accent(d):
             return ("#005fb8" if light else "#60cdff") if d.charging else ("#c42b1c" if light else "#ff6361") if d.pct <= LOW \
@@ -737,6 +851,15 @@ class Window:
         cw = x1 - x0
         oy = -self.scroll
         y = 28 + oy
+        if guide:
+            c.create_text(x0, y, text="Quick guide", anchor="nw", fill=fg, font=self.font(20, True))
+            c.create_text(x0, y + 38, text=self.fit("How to use BatteryTray, and which devices it supports", self.font(11), cw), anchor="nw", fill=dim, font=self.font(11))
+            y += 78
+            for head, text in GUIDE_TEXT:
+                c.create_text(x0, y, text=head, anchor="nw", fill=fg, font=self.font(12, True))
+                body = c.create_text(x0, y + 25, text=text, anchor="nw", fill=dim, font=self.font(11), width=cw)
+                y = c.bbox(body)[3] + 16
+            self.content_h = y - oy + 12
         if dev:
             acc = accent(dev)
             self.rrect(x0, y, x0 + 60, y + 60, 14, tint(acc))
@@ -754,15 +877,11 @@ class Window:
                 if part > 0:
                     self.rrect(sx, y, sx + max(6, seg * part), y + 10, 4, acc)
             y += 30
-            per_use, per_hour = rates(dev.hist.levels)
             h = dev.hist
+            learned, (left, full) = h.learned(), dev.estimates()
             tiles = [
-                ("TIME LEFT", "Charging" if dev.charging else f"{fmt_use(dev.pct / per_use)} of use" if per_use and per_hour
-                 else fmt_hours(dev.pct / per_hour) if per_hour else "Learning…",
-                 "" if dev.charging else f"≈ {fmt_hours(dev.pct / per_hour)} from now" if per_use and per_hour
-                 else "at your usual pace" if per_hour else "after a 30 min drop"),
-                ("FULL CHARGE", f"{fmt_use(100 / per_use)} of use" if per_use else fmt_hours(100 / per_hour) if per_hour else "Learning…",
-                 f"≈ {fmt_hours(100 / per_hour)} per charge" if per_use and per_hour else "improves every cycle"),
+                ("TIME LEFT", *left),
+                ("FULL CHARGE", *full),
                 ("CHARGES", str(h.charges), f"since {h.since.astimezone():%d %b %Y}"),
                 ("FULL CYCLES", f"{h.discharged / 100:.1f}", f"{h.discharged}% used in total"),
             ]
@@ -806,27 +925,30 @@ class Window:
                 runs[-1].append(pt(q.t, q.pct))
             if runs and now - pts[-1].t <= timedelta(minutes=30):
                 runs[-1].append(pt(now, dev.pct))
+            for a, b in zip(runs, runs[1:]):  # the app or the device was off: only a thin dotted line crosses it
+                c.create_line(*a[-1], *b[0], fill=tint(acc), dash=(2, 3))
             for r in runs:
                 if len(r) > 1:
                     c.create_polygon(*[v for p_ in r for v in p_], r[-1][0], bot, r[0][0], bot, fill=tint(acc), outline="")
                     c.create_line(*[v for p_ in r for v in p_], fill=acc, width=2)
             nx, ny = pt(now, dev.pct)
-            if not dev.charging and per_hour:
-                t = min(self.range / 4, dev.pct / per_hour)
-                ex, ey = pt(now + timedelta(hours=t), dev.pct - per_hour * t)
+            if not dev.charging and learned:
+                rest = max(0.1, learned.left(dev.pct) * (learned.pace or 1))
+                t = min(self.range / 4, rest)
+                ex, ey = pt(now + timedelta(hours=t), dev.pct * (1 - t / rest))
                 c.create_line(nx, ny, min(ex, right), ey, fill=acc, width=2, dash=(6, 4))
             c.create_oval(nx - 5, ny - 5, nx + 5, ny + 5, fill=acc, outline="")
             c.create_text(left, bot + 8, text="24 h ago" if self.range == 24 else f"{self.range // 24} days ago", anchor="nw", fill=dim, font=self.font(9))
             c.create_text(now_x, bot + 8, text="now", anchor="n", fill=dim, font=self.font(9))
             c.create_text(right, bot + 8, text="forecast", anchor="ne", fill=dim, font=self.font(9))
             y += ch + 48
-            cyc = last_full_cycle(h.levels)
-            life = [("Drain per hour of use", f"{per_use:.1f}%" if per_use else "learning"),
-                    ("Drain per day", f"{per_hour * 24:.1f}%" if per_hour else "learning"),
+            cyc = h.last_full_cycle()
+            life = [("Drain per hour of use", f"{100 / learned.full():.1f}%" if learned else "learning"),
+                    ("Drain per day", f"{short(2400 / learned.full() / learned.pace)}%" if learned and learned.pace else "learning"),
                     ("Last full charge", f"{cyc[0].pct}% → {cyc[1].pct}% in {fmt_hours((cyc[1].t - cyc[0].t).total_seconds() / 3600)}" if cyc else "not measured yet"),
                     ("Use in last full charge", fmt_use(cyc[2]) if cyc and cyc[2] > 0 else "–"),
                     ("Tracking since", f"{h.since.astimezone():%d %b %Y, %H:%M}"),
-                    ("Readings (7 days)", str(len(h.points)))]
+                    ("Readings (90 days)", str(len(h.points)))]
             specs = (self.receiver if dev.key == "mouse" else []) + dev.specs
             details = [("Type", KIND_NAMES[dev.kind]), ("Connection", dev.via)] + (specs or [("Details", "reading…")])
             col = (cw - 24) / 2
@@ -845,9 +967,10 @@ class Window:
 
         # ---- sidebar (drawn last, so it covers the scrolled side) ----
         c.create_rectangle(0, 0, sw, H, fill=side, outline="")
-        c.create_text(24, 24, text="BatteryTray", anchor="nw", fill=fg, font=self.font(18, True))
-        c.create_text(24, 76, text="DEVICES", anchor="nw", fill=dim, font=self.font(9, True))
-        y = 98
+        sy = -self.side
+        c.create_text(24, 24 + sy, text="BatteryTray", anchor="nw", fill=fg, font=self.font(18, True))
+        c.create_text(24, 76 + sy, text="DEVICES", anchor="nw", fill=dim, font=self.font(9, True))
+        y = 98 + sy
         for d in devs:
             acc = accent(d)
             if d is dev:
@@ -858,12 +981,21 @@ class Window:
             c.create_text(sw - 26, y + 21, text=f"{d.pct}%", anchor="ne", fill=dim if d.asleep else fg, font=self.font(12, True))
             c.create_text(74, y + 12, text=self.fit(d.name, self.font(11, True), sw - 160), anchor="nw", fill=fg, font=self.font(11, True))
             c.create_text(74, y + 33, text=self.fit(f"{d.via} · {state(d)}", self.font(10), sw - 152), anchor="nw", fill=dim, font=self.font(10))
-            self.clicks.append(((12, y, sw - 12, y + 62, True), lambda k=d.key: setattr(self, "selected", k)))
+            self.clicks.append(((12, y - sy, sw - 12, y + 62 - sy, True), lambda k=d.key: self.select(k)))
             y += 68
         if not devs:
             c.create_text(24, y, text="Looking for devices…" if self.busy else "No battery devices connected", anchor="nw", fill=dim, font=self.font(11))
+            y += 24
+        gy = max(H - 50, y + 10)  # below the devices: with many of them the sidebar scrolls
         if self.app.note:
-            c.create_text(24, H - 60, text=self.app.note, anchor="nw", fill=dim, font=self.font(9), width=sw - 40)
+            gy = max(gy, y + 70)
+            c.create_text(24, gy - 14, text=self.app.note, anchor="sw", fill=dim, font=self.font(9), width=sw - 40)
+        if guide:
+            self.rrect(12, gy, sw - 12, gy + 34, 8, tile)
+        c.create_text(26, gy + 17, text="?", anchor="w", fill=dim, font=self.font(12, True))
+        c.create_text(46, gy + 17, text="Quick guide", anchor="w", fill=fg, font=self.font(11))
+        self.clicks.append(((12, gy - sy, sw - 12, gy + 34 - sy, True), lambda: self.select(GUIDE)))
+        self.side_h = gy - sy + 50
 
     def run(self):
         self.root.mainloop()
@@ -875,31 +1007,41 @@ def self_test():
     assert parse(bytes.fromhex("0E20031314070E405080" + "00" * 22)) == (80, True, False)  # captured 2026-11-27
     assert parse(bytes.fromhex("0E2000000000000064" + "0C" + "00" * 22)) == (100, False, False)
     now = datetime.now(timezone.utc)
-    h = [Point(now - timedelta(hours=5), 95, False), Point(now - timedelta(hours=4), 90, False), Point(now, 70, False)]
-    assert abs(rates(h)[1] - 5) < 0.01
-    h.insert(2, Point(now - timedelta(minutes=10), 100, True))  # charge splits; 10 min is too short to count
-    assert abs(rates(h)[1] - 5) < 0.01
-    assert rates([Point(now - timedelta(minutes=10), 80, False), Point(now, 79, False)]) == (None, None)
+    def mouse(charges):
+        """Shows each level for its own number of hours of use, a reading every 10 minutes, 8 h of use a day."""
+        one = [lv for lv, hrs in ((100, 7), (80, 13), (60, 4), (30, 2), (5, 1)) for _ in range(hrs * 6)] * charges
+        ago = [(k // 48 * 24) + (k % 48) / 6 for k in reversed(range(len(one)))]
+        return [Point(now - timedelta(hours=a), lv, False, 600) for a, lv in zip(ago, one)]
+    pts = mouse(2)
+    for hrs in (2, 9, 15, 19, 22, 25):
+        i = len(pts) // 2 + hrs * 6
+        guess, real = History(points=pts[:i + 1]).learned().left(pts[i].pct), (len(pts) - 6 - i) / 6
+        assert abs(guess - real) < 4, (hrs, guess, real)
+    k = History(points=pts).learned()
+    assert k.sure and 26 < k.full() < 30 and 2.5 < k.pace < 4, (k.full(), k.pace)
+    assert History(points=[]).learned() is None and History(points=[Point(now - timedelta(hours=3), 80, False), Point(now, 80, False, 10800)]).learned() is None
+    k = History(points=[Point(now - timedelta(hours=5), 95, False), Point(now - timedelta(hours=4), 90, False, 3600), Point(now, 70, False, 14400)]).learned()
+    assert k.pace is None and not k.sure and abs(k.full() - 20) < 1, k.full()  # tracked for less than a day
     cyc = [Point(now - timedelta(days=4), 100, False), Point(now - timedelta(days=3), 80, False, 14400),
            Point(now - timedelta(days=2), 60, False, 14400), Point(now - timedelta(days=1), 40, False, 14400),
            Point(now - timedelta(hours=20), 45, True)]
-    per_use, per_hour = rates(cyc)
-    assert abs(per_use - 5) < 0.01 and abs(per_hour - 60 / 72) < 0.01
-    a, b, u = last_full_cycle(cyc)
+    a, b, u = History(points=cyc).last_full_cycle()
     assert (a.pct, b.pct, round(u)) == (100, 40, 12)
+    h = History(points=[Point(now - timedelta(hours=20), 80, False), Point(now - timedelta(hours=19), 80, False)])
+    h.record(9, False)  # a lone wrong level right after connecting is not shown
+    assert h.level() == 80 and len(h.points) == 2
+    h.record(80, False)
+    h.record(100, False)
+    h.record(100, False)
+    assert h.level() is not None and h.points[-1].pct == 100
     def counts(levels, charging=()):
         h = History(points=[Point(now - timedelta(hours=len(levels) - i), v, i in charging) for i, v in enumerate(levels)])
         h.count_until(now)
         return h.charges, h.discharged
     assert counts([90, 80, 100, 95], charging=(2,)) == (1, 15), counts([90, 80, 100, 95], charging=(2,))
     assert counts([60, 50, 60, 50, 60, 50]) == (0, 10), counts([60, 50, 60, 50, 60, 50])  # 10% steps flipping
-    assert len(stretches([Point(now - timedelta(minutes=60 - i * 10), 60 if i % 2 == 0 else 50, False) for i in range(6)])) == 1
+    assert len(stretches([Point(now - timedelta(minutes=60 - i * 10), 60 if i % 2 == 0 else 50, False) for i in range(6)], 20)) == 1
     assert counts([60, 50, 40, 100]) == (1, 20) and counts([80, 79, 95]) == (1, 1)
-    noisy = [Point(now - timedelta(hours=3), 85, False), Point(now - timedelta(hours=2), 83, False),
-             Point(now - timedelta(hours=1), 85, False), Point(now, 82, False)]
-    assert abs(rates(noisy)[1] - 1) < 0.01
-    steps = [Point(now - timedelta(days=5), 100, False), Point(now - timedelta(days=3), 80, False), Point(now, 80, False)]
-    assert abs(rates(steps)[1] - 20 / 48) < 0.001
     # a keyboard draining 60 -> 53 over 10 h whose readings jump up to 12% for a poll or two is not being charged
     swing = [0, 0, 0, 5, 0, -7, 0, 0, 3, 12, 0, -3]
     h = History(points=[Point(now - timedelta(minutes=600 - m), 60 - m * 7 // 600 + swing[m % 12], False) for m in range(600)])

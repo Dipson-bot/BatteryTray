@@ -1,5 +1,7 @@
 """Draws the BatteryTray window, tray image and menu text with sample devices and fails on any error (used by the checks)."""
+import sys
 import tempfile
+from PIL import ImageGrab
 import batterytray as b
 
 b.DATA_DIR = tempfile.mkdtemp()  # never the real history
@@ -17,15 +19,27 @@ errors = []
 w.root.report_callback_exception = lambda *e: errors.append(e)
 w.root.after(3000, w.root.quit)
 w.root.mainloop()
+assert w.selected == b.GUIDE, "the first start shows the guide"
+save = "--save" in sys.argv
+
+
+def picture(name):
+    if save:
+        w.root.update()
+        x, y = w.root.winfo_rootx(), w.root.winfo_rooty()
+        ImageGrab.grab((x, y, x + w.c.winfo_width(), y + w.c.winfo_height())).save(name)
+
+
+picture("window-guide.png")
 for d in w.app.ordered():
-    w.selected = d.key
+    w.select(d.key)
     w.draw()
     w.root.update()
     assert len(w.c.find_all()) > 80, "the window is empty"
+picture("window.png")
+w.light = not w.light  # the other theme
+w.draw()
+picture("window-other-theme.png")
 if errors:
     raise errors[0][1]
-if "--save" in __import__("sys").argv:
-    from PIL import ImageGrab
-    x, y = w.root.winfo_rootx(), w.root.winfo_rooty()
-    ImageGrab.grab((x, y, x + w.c.winfo_width(), y + w.c.winfo_height())).save("window.png")
 print("window ok, Tk", w.tk.TkVersion)

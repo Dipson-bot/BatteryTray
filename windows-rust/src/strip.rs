@@ -19,6 +19,7 @@ pub struct Strip {
     dragging: Cell<bool>,
     moved: Cell<bool>,
     was_down: Cell<bool>,
+    clicked: Cell<bool>, // no card over the window just opened, until the cursor leaves the strip
     hint: Cell<HWND>,
     hint_text: RefCell<String>,
 }
@@ -138,7 +139,10 @@ impl Strip {
             if down { return self.drag(&key, off, c, r) }
             *self.pressed.borrow_mut() = None;
             self.hide_hint();
-            if !self.dragging.replace(false) { app().open_window(Some(&key)) } // pressed and released in place
+            if !self.dragging.replace(false) { // pressed and released in place
+                self.clicked.set(true);
+                app().open_window(Some(&key))
+            }
             else if off { app().move_to_tray(&key, true) }
             else if self.moved.get() {
                 let keys = self.keys.borrow().clone();
@@ -147,7 +151,7 @@ impl Strip {
             }
             return;
         }
-        if !win::contains(r, c) { return } // the card hides itself once the cursor leaves the strip
+        if !win::contains(r, c) { return self.clicked.set(false) } // the card hides itself once the cursor leaves the strip
         let (x, half) = (c.x - r.left, (7.0 * s) as i32); // half the gap between items belongs to each neighbour
         let Some((key, ix, iw)) = self.items.borrow().iter().find(|i| x >= i.1 - half && x < i.1 + i.2 + half).cloned() else { return };
         if pressed_now {
@@ -155,7 +159,7 @@ impl Strip {
             self.press_at.set(c);
             self.dragging.set(false);
             self.moved.set(false);
-        } else if !down && !(app().card.visible.get() && *app().card.key.borrow() == key) {
+        } else if !down && !self.clicked.get() && !(app().card.visible.get() && *app().card.key.borrow() == key) {
             app().card.show(&key, RECT { left: r.left + ix, right: r.left + ix + iw, ..r }, r);
         }
     }

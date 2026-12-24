@@ -8,6 +8,16 @@ use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::Invalidate
 pub const W: f32 = 1000.0;
 pub const H: f32 = 780.0;
 const SIDE: f32 = 280.0;
+pub const GUIDE: &str = "guide"; // selected like a device
+
+const GUIDE_TEXT: [(&str, &str); 6] = [
+    ("On the taskbar", "Point at a device for its card, click it for this window, right-click it for the menu. Drag a device sideways to reorder it, or onto the ^ arrow to hide it there."),
+    ("What works", "Bluetooth keyboards, mice, headphones, controllers and pens that report a battery level: the ones that show a percentage in Windows Settings › Bluetooth & devices. Also a mouse on the HS6219 2.4 GHz receiver (USB ID 32C2:0027)."),
+    ("What does not work", "Other 2.4 GHz USB receivers (Logitech, Razer and so on): Windows does not know their battery level. If the device also has Bluetooth, connect it that way. Wired devices have no battery to show."),
+    ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE."),
+    ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. Nothing is sent to the internet."),
+];
 
 #[derive(Clone)]
 enum Act { Select(String), Range(i32), Startup, AllInTray, OnTaskbar(String) }
@@ -18,12 +28,14 @@ pub struct Dashboard {
     range: Cell<i32>,
     scroll: Cell<f32>, // the right side scrolls when the window is shorter than it
     pub content: Cell<f32>,
+    side: Cell<f32>, // the same for the sidebar
+    side_content: Cell<f32>,
     hits: RefCell<Vec<(RectF, Act)>>,
 }
 
 impl Default for Dashboard {
     fn default() -> Self {
-        Dashboard { hwnd: Default::default(), selected: Default::default(), range: Cell::new(24), scroll: Default::default(), content: Default::default(), hits: Default::default() }
+        Dashboard { hwnd: Default::default(), selected: Default::default(), range: Cell::new(24), scroll: Default::default(), content: Default::default(), side: Default::default(), side_content: Default::default(), hits: Default::default() }
     }
 }
 
@@ -31,7 +43,10 @@ pub struct View<'a> { pub devs: &'a [Device], pub quiet: &'a [Quiet], pub settin
 
 impl Dashboard {
     pub fn open(&self, key: Option<&str>) {
-        if let Some(k) = key { *self.selected.borrow_mut() = k.into() }
+        if let Some(k) = key {
+            *self.selected.borrow_mut() = k.into();
+            self.scroll.set(0.0);
+        } else if self.hwnd.get().is_invalid() && *self.selected.borrow() == GUIDE { self.selected.borrow_mut().clear() }
         unsafe {
             if self.hwnd.get().is_invalid() {
                 let Some(h) = win::create(w!("BatteryTray.Window"), wndproc, WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0), None) else { return };
@@ -58,7 +73,7 @@ impl Dashboard {
 
     fn hit(&self, h: HWND, l: LPARAM) -> Option<Act> {
         let (x, y) = (l.0 as i16 as f32, (l.0 >> 16) as i16 as f32);
-        let y = if x < SIDE * dpi(h) { y } else { y + self.scroll.get() }; // the sidebar stays put
+        let y = y + if x < SIDE * dpi(h) { self.side.get() } else { self.scroll.get() };
         self.hits.borrow().iter().find(|(r, _)| x >= r.X && x < r.X + r.Width && y >= r.Y && y < r.Y + r.Height).map(|(_, a)| a.clone())
     }
 
@@ -88,14 +103,18 @@ impl Dashboard {
 
         // the selected device, or the first one when it is gone
         let mut selected = self.selected.borrow_mut();
+        let guide = *selected == GUIDE || v.devs.is_empty() && v.quiet.is_empty();
         let mut quiet = v.quiet.iter().find(|q| format!("quiet-{}", q.address) == *selected);
-        let dev = if quiet.is_some() { None } else { v.devs.iter().find(|d| d.key == *selected).or(v.devs.first()) };
-        if dev.is_none() && quiet.is_none() { quiet = v.quiet.first() }
-        *selected = dev.map(|d| d.key.clone()).or(quiet.map(|q| format!("quiet-{}", q.address))).unwrap_or_default();
+        let dev = if quiet.is_some() || guide { None } else { v.devs.iter().find(|d| d.key == *selected).or(v.devs.first()) };
+        if dev.is_none() && quiet.is_none() && !guide { quiet = v.quiet.first() }
+        if !guide { *selected = dev.map(|d| d.key.clone()).or(quiet.map(|q| format!("quiet-{}", q.address))).unwrap_or_default() }
 
         // ---- sidebar ----
         let sw = SIDE * s;
         g.rect(side, 0.0, 0.0, sw, ch);
+        let side_scroll = self.side.get().min(self.side_content.get() - ch).max(0.0);
+        self.side.set(side_scroll);
+        g.shift(-side_scroll);
         g.image(&Bitmap::logo(), 22.0 * s, 22.0 * s, 28.0 * s, 28.0 * s);
         g.text("BatteryTray", &title, fg, 58.0 * s, 22.0 * s);
         let (rx, rw) = (12.0 * s, sw - 24.0 * s);
@@ -132,10 +151,10 @@ impl Dashboard {
                 y += 56.0 * s;
             }
         }
-        if v.devs.is_empty() && v.quiet.is_empty() { g.text("No battery devices connected", &body, dim, 24.0 * s, y) }
+        if v.devs.is_empty() && v.quiet.is_empty() { g.text("No battery devices connected", &body, dim, 24.0 * s, y); y += 22.0 * s }
 
         // settings at the bottom of the sidebar
-        let by = ch - 142.0 * s;
+        let by = (ch - 174.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
         g.text("SETTINGS", &caps, dim, 24.0 * s, by);
         let mut toggles = vec![
             ("Start with Windows".to_string(), shortcuts::starts_with_windows(), Act::Startup),
@@ -150,32 +169,50 @@ impl Dashboard {
             hit(x, y - 4.0 * s, 230.0 * s, 28.0 * s, act);
         }
 
+        let gy = by + 120.0 * s;
+        if guide { g.round(tile, rx, gy - 5.0 * s, rw, 30.0 * s, 8.0 * s) }
+        g.text_center("\u{E897}", &icons, dim, 24.0 * s, gy, 36.0 * s, 20.0 * s);
+        g.text("Quick guide", &body, fg, 70.0 * s, gy + s);
+        hit(rx, gy - 5.0 * s, rw, 30.0 * s, Act::Select(GUIDE.into()));
+        self.side_content.set(by + 174.0 * s);
+        g.unshift();
+        // a thin scroll indicator for a side that does not fit
+        let bar = |right: f32, scroll: f32, content: f32| if content > ch + 1.0 {
+            let th = ch * ch / content;
+            g.round(faint, right - 7.0 * s, scroll / (content - ch) * (ch - th) + 2.0 * s, 4.0 * s, th - 4.0 * s, 2.0 * s);
+        };
+        bar(sw, side_scroll, self.side_content.get());
+
         let (x0, x1) = (sw + 32.0 * s, cw - 32.0 * s);
         let w = x1 - x0;
+        let scroll = self.scroll.get().min(self.content.get() - ch).max(0.0);
+        self.scroll.set(scroll);
+        g.shift(-scroll);
+        let page = |head: &str, sub: &str, parts: &[(&str, &str)]| {
+            g.text(&g.fit(head, &h1, w), &h1, fg, x0, 32.0 * s);
+            g.text(sub, &body, dim, x0 + s, 68.0 * s);
+            let mut y = 108.0 * s;
+            for (head, text) in parts {
+                if !head.is_empty() { g.text(head, &h2, fg, x0, y); y += 24.0 * s }
+                y += g.paragraph(text, &body, dim, x0 - 2.0 * s, y, w) + 16.0 * s;
+            }
+            self.content.set(y + 12.0 * s);
+            g.unshift();
+            bar(cw, scroll, self.content.get());
+        };
+        if guide { return page("Quick guide", "How to use BatteryTray, and which devices it supports", &GUIDE_TEXT) }
         if let Some(q) = quiet {
             // why a connected device shows no battery, and how to get one
-            self.content.set(0.0);
-            self.scroll.set(0.0);
-            g.text(&g.fit(&q.name, &h1, w), &h1, fg, x0, 32.0 * s);
-            g.text("Connected · no battery level", &body, dim, x0 + s, 68.0 * s);
-            let mut y = 112.0 * s;
-            for (head, text) in [
-                ("", format!("{} is connected, but it does not tell Windows its battery level, so there is nothing to show. Windows' own Bluetooth panel shows no percentage for it either.", q.name)),
-                ("Why", "Many keyboards and mice have two Bluetooth modes. In the older Bluetooth 3.0 mode they send no battery level; in Bluetooth 5.0 (Low Energy) mode they do. The same device often appears as \"BT3.0 …\" in one mode and \"BT5.0 …\" in the other.".into()),
-                ("To see its battery", "Remove the device in Settings › Bluetooth & devices, switch it to its Bluetooth 5.0 / BLE channel (its manual says how, often a long press on a channel key), then add it again and choose the name that says 5.0 or BLE. BatteryTray shows it within 20 seconds.".into()),
-                ("Bluetooth address", pretty_address(&q.address)),
-            ] {
-                if !head.is_empty() { g.text(head, &h2, fg, x0, y); y += 24.0 * s }
-                y += g.paragraph(&text, &body, dim, x0, y, w) + 18.0 * s;
-            }
-            return;
+            return page(&q.name, "Connected · no battery level", &[
+                ("", &format!("{} is connected, but it does not tell Windows its battery level, so there is nothing to show. Windows' own Bluetooth panel shows no percentage for it either.", q.name)),
+                ("Why", "Many keyboards and mice have two Bluetooth modes. In the older Bluetooth 3.0 mode they send no battery level; in Bluetooth 5.0 (Low Energy) mode they do. The same device often appears as \"BT3.0 …\" in one mode and \"BT5.0 …\" in the other."),
+                ("To see its battery", "Remove the device in Settings › Bluetooth & devices, switch it to its Bluetooth 5.0 / BLE channel (its manual says how, often a long press on a channel key), then add it again and choose the name that says 5.0 or BLE. BatteryTray shows it within 20 seconds."),
+                ("Bluetooth address", &pretty_address(&q.address)),
+            ]);
         }
         let Some(d) = dev else { return };
 
         // ---- selected device (scrolls) ----
-        let scroll = self.scroll.get().min(self.content.get() - ch).max(0.0);
-        self.scroll.set(scroll);
-        g.shift(-scroll);
         let accent = accent(d, light);
         let (icon, huge, value) = (Font::new(ICONS, 26.0 * s, false), Font::new(DISPLAY, 40.0 * s, true), Font::new(DISPLAY, 20.0 * s, true));
         let mut y = 28.0 * s;
@@ -200,8 +237,10 @@ impl Dashboard {
             let x = x0 + i as f32 * (tw + 12.0 * s);
             g.round(tile, x, y, tw, 88.0 * s, 10.0 * s);
             g.text(label, &caps, dim, x + 14.0 * s, y + 12.0 * s);
-            g.text(&g.fit(&v, &value, tw - 28.0 * s), &value, fg, x + 14.0 * s, y + 30.0 * s);
-            g.text(&g.fit(&sub, &small, tw - 28.0 * s), &small, dim, x + 14.0 * s, y + 62.0 * s);
+            let room = tw - 22.0 * s;
+            let font = if g.width(&v, &value) > room { &h2 } else { &value }; // a small window
+            g.text(&g.fit(&v, font, room), font, fg, x + 14.0 * s, y + 30.0 * s);
+            g.text(&g.fit(&sub, &small, room), &small, dim, x + 14.0 * s, y + 62.0 * s);
         }
         y += 108.0 * s;
 
@@ -236,15 +275,14 @@ impl Dashboard {
         y += 198.0 * s;
 
         // two columns: battery life and device details
-        let (per_use, per_hour) = rates(&d.hist.levels);
-        let cycle = last_full_cycle(&d.hist.levels);
+        let (learned, cycle) = (d.hist.learned(), d.hist.last_full_cycle());
         let life: Specs = vec![
-            ("Drain per hour of use", per_use.map_or("learning".into(), |v| format!("{v:.1}%"))),
-            ("Drain per day", per_hour.map_or("learning".into(), |v| format!("{}%", short(v * 24.0)))),
-            ("Last full charge", cycle.as_ref().map_or("not measured yet".into(), |c| format!("{}% → {}% in {}", c.from.pct, c.to.pct, hours_text(c.hours())))),
+            ("Drain per hour of use", learned.as_ref().map_or("learning".into(), |l| format!("{:.1}%", 100.0 / l.full()))),
+            ("Drain per day", learned.as_ref().and_then(|l| Some(2400.0 / l.full() / l.pace?)).map_or("learning".into(), |v| format!("{}%", short(v)))),
+            ("Last full charge", cycle.as_ref().map_or("not measured yet".into(), |c| format!("{}% → {}% in {}", c.from, c.to, hours_text(c.hours)))),
             ("Use in last full charge", cycle.filter(|c| c.use_hours > 0.0).map_or("–".into(), |c| use_hours(c.use_hours))),
             ("Tracking since", date(d.hist.since, true)),
-            ("Readings (7 days)", d.hist.points.len().to_string()),
+            ("Readings (90 days)", d.hist.points.len().to_string()),
         ];
         let mut details: Specs = vec![("Type", format!("{}{}", d.kind.name(), if d.kind_from_device { "" } else { " (from name)" }))];
         details.extend(d.specs.iter().cloned());
@@ -255,8 +293,8 @@ impl Dashboard {
             g.text(head, &h2, fg, x, y);
             let mut cy = y + 28.0 * s;
             for (k, v) in rows {
-                g.text(&g.fit(k, &body, col * 0.45), &body, dim, x, cy);
-                g.text(&g.fit(&v, &body, col * 0.55 - 8.0 * s), &body, fg, x + col * 0.45 + 8.0 * s, cy);
+                g.text(&g.fit(k, &body, col * 0.47), &body, dim, x, cy);
+                g.text(&g.fit(&v, &body, col * 0.53 - 8.0 * s), &body, fg, x + col * 0.47 + 8.0 * s, cy);
                 cy += 23.0 * s;
                 g.line(faint, 1.0, DashStyleSolid, pt(x, cy - 4.0 * s), pt(x + col, cy - 4.0 * s));
             }
@@ -265,10 +303,7 @@ impl Dashboard {
         let content = end + 24.0 * s;
         self.content.set(content);
         g.unshift();
-        if content > ch { // a thin scroll indicator
-            let th = ch * ch / content;
-            g.round(faint, cw - 7.0 * s, scroll / (content - ch) * (ch - th) + 2.0 * s, 4.0 * s, th - 4.0 * s, 2.0 * s);
-        }
+        bar(cw, scroll, content);
     }
 }
 
@@ -287,11 +322,14 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_MOUSEMOVE => unsafe { SetCursor(LoadCursorW(None, if d.hit(h, l).is_some() { IDC_HAND } else { IDC_ARROW }).ok()); },
         WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => return LRESULT(1), // set by WM_MOUSEMOVE
         WM_MOUSEWHEEL => {
-            d.scroll.set((d.scroll.get() - (w.0 >> 16) as i16 as f32 * dpi(h) * 0.5).max(0.0)); // draw() keeps it within the content
+            let mut p = win::cursor();
+            unsafe { let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut p); }
+            let side = if (p.x as f32) < SIDE * dpi(h) { &d.side } else { &d.scroll };
+            side.set((side.get() - (w.0 >> 16) as i16 as f32 * dpi(h) * 0.5).max(0.0)); // draw() keeps it within the content
             d.redraw();
         }
         WM_GETMINMAXINFO => unsafe {
-            (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (860.0 * dpi(h)) as i32, y: (520.0 * dpi(h)) as i32 };
+            (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (900.0 * dpi(h)) as i32, y: (520.0 * dpi(h)) as i32 };
         },
         WM_DPICHANGED => unsafe {
             let r = *(l.0 as *const RECT);
