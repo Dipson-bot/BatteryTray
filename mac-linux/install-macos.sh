@@ -19,13 +19,19 @@ fi
 # python3 comes with the Xcode Command Line Tools; macOS offers to install them on first use
 command -v python3 >/dev/null || { echo "Install Python 3 first (xcode-select --install)." >&2; exit 1; }
 
+# the window needs Tkinter, which Homebrew's Python leaves out: take the first Python that has it
+py=python3
+for p in python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /usr/bin/python3; do
+  if "$p" -c "import tkinter" 2>/dev/null; then py="$p"; break; fi
+done
+
 echo "1/4 Python environment"
 mkdir -p "$app"
-python3 -m venv "$app/venv"
+"$py" -m venv --clear "$app/venv"
 "$app/venv/bin/pip" install --quiet --disable-pip-version-check hidapi pystray pillow
 install -m 755 "$here/batterytray.py" "$app/batterytray.py"
 "$app/venv/bin/python" "$app/batterytray.py" --test
-"$app/venv/bin/python" -c "import tkinter" 2>/dev/null || echo "Note: this Python has no Tkinter, so the window will not open (the menu bar icon still works)."
+"$app/venv/bin/python" -c "import tkinter" 2>/dev/null || echo "Note: this Python has no Tkinter, so the window will not open (the menu bar icon still works). To fix it: brew install python-tk, then run this again."
 
 echo "2/4 BatteryTray.app in ~/Applications (Spotlight finds it)"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
