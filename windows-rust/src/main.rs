@@ -336,6 +336,15 @@ fn snapshot(dir: &std::path::Path) {
     a.receive(levels(), false);
     let list: Vec<_> = a.devices.borrow().iter().map(|d| (d.key.clone(), d.address.clone())).collect();
     list.into_iter().for_each(|(k, addr)| a.receive(specs(k, addr), false));
+    for d in a.devices.borrow_mut().iter_mut() { // the pictures may be published: no addresses or serial numbers
+        for (label, value) in d.specs.iter_mut() {
+            match *label {
+                "Bluetooth address" => *value = "A1:B2:C3:D4:E5:F6".into(),
+                "Serial number" | "Receiver serial" | "Paired mouse ID" => *value = "0123ABCD".into(),
+                _ => {}
+            }
+        }
+    }
     let settings = a.settings.borrow();
     a.devices.borrow_mut().sort_by_cached_key(|d| (settings.rank(&d.key), d.name.clone()));
     let (devs, quiet) = (a.devices.borrow(), a.quiet.borrow());

@@ -2,13 +2,15 @@
 
 See the battery level of your wireless devices at a glance, including mice, keyboards, headphones and controllers: on the **Windows** taskbar, in the **macOS** menu bar, or in the **Linux** system tray. It learns how long each battery really lasts from the way you use it.
 
-![BatteryTray on the Windows 11 taskbar: mouse 80%, keyboard 83%, next to the clock](docs/taskbar.png)
+![BatteryTray on the Windows 11 taskbar: mouse 100%, keyboard 53%](docs/taskbar.png)
 
 The first time you open it, a short **Quick guide** explains how it works and which devices it supports; it stays one click away in the window.
 
+![The Quick guide: on the taskbar, what works, what does not work, a device is missing, how time left is learned](docs/window-guide-light.png)
+
 Open **BatteryTray** from the Start menu (or click a device on the taskbar) for the full window: every device, its learned estimates, how many times it was charged, its history and its details.
 
-![The BatteryTray window: mouse at 80% with time left, full charge, charges, full cycles, battery history and device details](docs/window-mouse-dark.png)
+![The BatteryTray window: mouse at 100% with time left, full charge, charges, full cycles, battery history and device details](docs/window-mouse-dark.png)
 
 ![The BatteryTray window in light mode, keyboard selected](docs/window-keyboard-light.png)
 
