@@ -29,7 +29,7 @@ impl Kind {
         let has = |w: &[&str]| w.iter().any(|x| n.contains(x));
         if has(&["keyboard", " kb ", " keys", "keychron"]) { Kind::Keyboard }
         else if has(&["mouse", " mice"]) { Kind::Mouse }
-        else if has(&["controller", "gamepad", "xbox", "dualsense", "dualshock", "joy-con", "8bitdo"]) { Kind::Gamepad }
+        else if has(&["controller", "gamepad", "xbox", "dualsense", "dualshock", "joy-con", "8bitdo", "wireless controller"]) { Kind::Gamepad }
         else if has(&[" pen ", "stylus", "pencil"]) { Kind::Pen }
         else if has(&["speaker", "soundbar", " boom", " flip", " charge "]) { Kind::Speaker }
         else if has(&["bud", "pods", "headset", "headphone", "earphone", " tws", " wh-", " wf-", "audio"]) { Kind::Headset }
@@ -76,7 +76,7 @@ pub fn clean_name(name: &str) -> String {
 
 // ---- Bluetooth ----
 
-pub struct Bt { pub address: String, pub name: String, pub pct: i32, pub hands_free: bool }
+pub struct Bt { pub address: String, pub name: String, pub pct: i32, pub hands_free: bool, pub via: &'static str, pub charging: bool, pub kind: Option<Kind> }
 pub struct Quiet { pub address: String, pub name: String } // connected, but gives Windows no battery level
 
 const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5), pid: 2 }; // the % Windows shows in Settings
@@ -128,7 +128,7 @@ fn classic(addr: &str) -> Option<BLUETOOTH_DEVICE_INFO> {
     unsafe { (BluetoothGetDeviceInfo(None, &mut i) == 0).then_some(i) }
 }
 
-/// Connected Bluetooth devices: with a battery level (Bluetooth LE, or classic hands-free audio), and without one.
+/// Connected devices with a battery level (Bluetooth LE, classic hands-free audio, game controllers), and Bluetooth ones without.
 pub fn bluetooth() -> (Vec<Bt>, Vec<Quiet>) {
     let (mut found, mut quiet): (Vec<Bt>, Vec<Quiet>) = (vec![], vec![]);
     for (enumerator, is_classic) in [(w!("BTHLE"), false), (w!("BTHENUM"), true)] {
@@ -141,13 +141,15 @@ pub fn bluetooth() -> (Vec<Bt>, Vec<Quiet>) {
                 // classic hands-free entries (earbuds, headsets) keep "connected" false even while connected: ask
                 // the Bluetooth stack for the device's real state instead
                 Some(pct) if connected(&id) || is_classic && classic(&addr).is_some_and(|i| i.fConnected.as_bool()) => {
-                    if !found.iter().any(|b| b.address == addr) { found.push(Bt { name: name(&id), address: addr, pct: pct as i32, hands_free: is_classic }) }
+                    if !found.iter().any(|b| b.address == addr) { found.push(Bt { name: name(&id), address: addr, pct: pct as i32, hands_free: is_classic, via: "Bluetooth", charging: false, kind: None }) }
                 }
                 None if is_device && connected(&id) && !quiet.iter().any(|q| q.address == addr) => quiet.push(Quiet { name: name(&id), address: addr }),
                 _ => {}
             }
         }
     }
+    crate::pads::add(&mut found, &quiet);
+    crate::logitech::devices().into_iter().for_each(|d| crate::pads::numbered(&mut found, d));
     quiet.retain(|q| !found.iter().any(|b| b.address == q.address));
     (found, quiet)
 }
@@ -180,7 +182,8 @@ pub fn bluetooth_specs(addr: &str) -> (Specs, Option<Kind>) {
                 }
                 0x2A01 if b.len() >= 2 => { // appearance: category 15 = input device
                     kind = match (u16_at(0) >> 6, u16_at(0) & 63) {
-                        (15, 1) => Some(Kind::Keyboard), (15, 2) => Some(Kind::Mouse), (15, 3 | 4) => Some(Kind::Gamepad), (15, 5..=7) => Some(Kind::Pen), _ => None,
+                        (15, 1) => Some(Kind::Keyboard), (15, 2) => Some(Kind::Mouse), (15, 3 | 4) => Some(Kind::Gamepad), (15, 5..=7) => Some(Kind::Pen),
+                        (33, _) => Some(Kind::Speaker), (37, _) => Some(Kind::Headset), _ => None,
                     };
                     continue;
                 }
@@ -197,7 +200,7 @@ pub fn bluetooth_specs(addr: &str) -> (Specs, Option<Kind>) {
     let (class, kind) = match major {
         1 => ("Computer", None),
         2 => ("Phone", Some(Kind::Phone)),
-        4 => (match minor { 1 => "Audio / headset", 2 => "Audio / hands-free", 5 => "Audio / loudspeaker", 6 => "Audio / headphones", _ => "Audio / video" }, Some(Kind::Headset)),
+        4 => (match minor { 1 => "Audio / headset", 2 => "Audio / hands-free", 5 => "Audio / loudspeaker", 6 => "Audio / headphones", 7 => "Audio / portable speaker", 8 => "Audio / car", 10 => "Audio / hi-fi", _ => "Audio / video" }, Some(if matches!(minor, 5 | 7 | 8 | 10) { Kind::Speaker } else { Kind::Headset })),
         5 => match (minor & 15, cod & 0xC0) {
             (1 | 2, _) => ("Peripheral / game controller", Some(Kind::Gamepad)),
             (7, _) => ("Peripheral / pen", Some(Kind::Pen)),
@@ -242,14 +245,14 @@ fn gatt_values(addr: &str) -> Vec<(u16, Vec<u8>)> {
 // Vendor collection FF0F:0001: output report 0E <op> (16 bytes) -> input report 0E <op> ... (32 bytes).
 // Only read queries are ever sent. Checked on real hardware.
 
-struct Handle(HANDLE);
+pub struct Handle(pub HANDLE);
 impl Drop for Handle { fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } } }
 
-fn open(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<Handle> {
+pub fn open(path: &str, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Option<Handle> {
     unsafe { CreateFileW(&HSTRING::from(path), access, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, flags, None).ok().map(Handle) }
 }
 
-fn interfaces(class: &GUID) -> Vec<String> {
+pub fn interfaces(class: &GUID) -> Vec<String> {
     unsafe {
         let (mut n, present) = (0, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
         if CM_Get_Device_Interface_List_SizeW(&mut n, class, None, present) != CR_SUCCESS { return vec![] }
@@ -277,27 +280,35 @@ impl Dongle {
         // WriteFile got no reply in testing; the SET_REPORT path does.
         if !unsafe { HidD_SetOutputReport(self.0 .0, tx.as_ptr() as *const c_void, 16) } { return None }
         for _ in 0..5 {
-            let rx = self.read(timeout)?;
+            let rx: [u8; 32] = self.0.read(32, timeout)?.try_into().ok()?;
             if rx[0] == 0x0E && rx[1] == op { return Some(rx) }
         }
         None
     }
 
-    fn read(&self, timeout: u32) -> Option<[u8; 32]> {
-        unsafe {
-            let event = Handle(CreateEventW(None, true, false, None).ok()?);
-            let (mut rx, mut n) = ([0u8; 32], 0);
-            let mut o = OVERLAPPED { hEvent: event.0, ..Default::default() };
-            if let Err(e) = ReadFile(self.0 .0, Some(&mut rx), None, Some(&mut o)) { if e.code() != ERROR_IO_PENDING.to_hresult() { return None } }
-            if WaitForSingleObject(event.0, timeout) != WAIT_OBJECT_0 { let _ = CancelIoEx(self.0 .0, Some(&o)); }
-            GetOverlappedResult(self.0 .0, &o, &mut n, true).ok()?; // also waits for a cancelled read to let go of the buffer
-            (n == 32).then_some(rx)
-        }
-    }
 }
 
 impl Handle {
-    fn caps(&self) -> Option<HIDP_CAPS> {
+    /// One input report of at most `size` bytes.
+    pub fn read(&self, size: usize, timeout: u32) -> Option<Vec<u8>> {
+        let mut rx = vec![0u8; size];
+        let n = self.wait(timeout, |o| unsafe { ReadFile(self.0, Some(&mut rx), None, Some(o)) })?;
+        rx.truncate(n);
+        Some(rx)
+    }
+    pub fn write(&self, tx: &[u8], timeout: u32) { self.wait(timeout, |o| unsafe { WriteFile(self.0, Some(tx), None, Some(o)) }); }
+    fn wait(&self, timeout: u32, start: impl FnOnce(*mut OVERLAPPED) -> Result<()>) -> Option<usize> {
+        unsafe {
+            let event = Handle(CreateEventW(None, true, false, None).ok()?);
+            let mut n = 0;
+            let mut o = OVERLAPPED { hEvent: event.0, ..Default::default() };
+            if let Err(e) = start(&mut o) { if e.code() != ERROR_IO_PENDING.to_hresult() { return None } }
+            if WaitForSingleObject(event.0, timeout) != WAIT_OBJECT_0 { let _ = CancelIoEx(self.0, Some(&o)); }
+            GetOverlappedResult(self.0, &o, &mut n, true).ok()?; // also waits for a cancelled one to let go of the buffer
+            Some(n as usize)
+        }
+    }
+    pub fn caps(&self) -> Option<HIDP_CAPS> {
         unsafe {
             let (mut d, mut c) = (PHIDP_PREPARSED_DATA::default(), HIDP_CAPS::default());
             if !HidD_GetPreparsedData(self.0, &mut d) { return None }
@@ -356,7 +367,8 @@ mod tests {
     }
     #[test] fn kinds_and_names() {
         for (n, hf, k) in [("BT5.0 KB", false, Kind::Keyboard), ("BT Mouse", false, Kind::Mouse), ("Pixel Buds Pro", false, Kind::Headset),
-            ("Xbox Wireless Controller", false, Kind::Gamepad), ("MX Keys", false, Kind::Keyboard), ("Ultima atom 520 pro", true, Kind::Headset), ("Open Gear", false, Kind::Other)] {
+            ("Xbox Wireless Controller", false, Kind::Gamepad), ("MX Keys", false, Kind::Keyboard), ("Ultima atom 520 pro", true, Kind::Headset), ("Open Gear", false, Kind::Other), ("DualSense Edge", false, Kind::Gamepad), ("Wireless Controller", false, Kind::Gamepad),
+            ("Joy-Con (L)", false, Kind::Gamepad), ("Switch Pro Controller", false, Kind::Gamepad), ("JBL Flip 6", false, Kind::Speaker)] {
             assert_eq!(Kind::guess(n, hf), k, "{n}");
         }
         assert_eq!(clean_name("Ultima atom 520 pro Hands-Free AG"), "Ultima atom 520 pro");

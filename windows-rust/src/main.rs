@@ -1,6 +1,6 @@
 //! BatteryTray for Windows: battery levels of wireless devices next to the taskbar clock. The mouse on its HS6219
-//! 2.4 GHz receiver is read through the receiver; every connected Bluetooth device that reports a battery
-//! (keyboards, mice, headphones, controllers...) is read from Windows. Each device learns its own battery life from
+//! 2.4 GHz receiver is read through the receiver, so are devices on Logitech receivers and game controllers; every
+//! connected Bluetooth device that reports a battery (keyboards, mice, headphones...) is read from Windows. Each device learns its own battery life from
 //! use. Shown as a taskbar strip (drag to reorder) or as notification-area icons (drag onto the ^ to hide there).
 #![windows_subsystem = "windows"]
 mod card;
@@ -8,6 +8,8 @@ mod dashboard;
 mod devices;
 mod gfx;
 mod history;
+mod logitech;
+mod pads;
 mod settings;
 mod shortcuts;
 mod strip;
@@ -15,7 +17,7 @@ mod tray;
 mod win;
 
 use devices::*;
-use std::{cell::{Cell, RefCell}, io::Write, sync::mpsc::*, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, io::Write, sync::{atomic::Ordering::Relaxed, mpsc::*}, time::{Duration, Instant}};
 use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Threading::CreateMutexW}, UI::WindowsAndMessaging::*}};
 
 const BT_MOUSE: &str = "BT Mouse"; // the same mouse over Bluetooth: one device with the 2.4 GHz one
@@ -101,6 +103,7 @@ fn specs(key: String, mut addr: String) -> Msg {
     }
     let (bt, kind) = bluetooth_specs(&addr);
     r.extend(bt);
+    if r.is_empty() { r.push(("Address", "not reported".into())) }
     Msg::Specs(key, addr, r, kind)
 }
 
@@ -153,8 +156,9 @@ impl App {
         let (mouse, others): (Vec<_>, Vec<_>) = bt.into_iter().partition(|b| b.name == BT_MOUSE);
         for b in others {
             let name = clean_name(&b.name);
-            let kind = Kind::guess(&name, b.hands_free);
-            set(format!("bt-{}", b.address), name, kind, "Bluetooth", b.pct, false, Some(b.address)); // shortcut: connected counts as in use
+            let kind = b.kind.unwrap_or_else(|| Kind::guess(&name, b.hands_free));
+            let id = if b.address.is_empty() { name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect() } else { b.address.clone() };
+            set(format!("bt-{id}"), name, kind, b.via, b.pct, b.charging, Some(b.address)); // shortcut: connected counts as in use
         }
         match (dongle, mouse.into_iter().next()) {
             (Some(r), _) if r.online => set("mouse".into(), "Mouse".into(), Kind::Mouse, "2.4 GHz", r.pct, r.charging, None),
@@ -167,6 +171,13 @@ impl App {
                 seen.push("mouse".into());
             }
             _ => {}
+        }
+        if logitech::PRESENT.load(Relaxed) {
+            // on a Logitech receiver, but not answering: asleep, keep the last level
+            for d in devs.iter_mut().filter(|d| d.key != "mouse" && d.via == "2.4 GHz" && !seen.contains(&d.key)).collect::<Vec<_>>() {
+                (d.asleep, d.charging) = (true, false);
+                seen.push(d.key.clone());
+            }
         }
         devs.retain(|d| seen.contains(&d.key)); // disconnected: off the taskbar
     }
@@ -356,5 +367,23 @@ fn snapshot(dir: &std::path::Path) {
             *a.dash.selected.borrow_mut() = d.key.clone();
             window(&kind);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn a_sleeping_logitech_mouse_stays() {
+        start(HWND::default(), settings::Settings::load());
+        let mouse = || Bt { address: String::new(), name: "Test Mouse 7".into(), pct: 70, hands_free: false, via: "2.4 GHz", charging: false, kind: Some(Kind::Mouse) };
+        let state = || app().devices.borrow().iter().map(|d| (d.key.clone(), d.pct, d.asleep)).collect::<Vec<_>>();
+        logitech::PRESENT.store(true, Relaxed);
+        app().apply(None, vec![mouse()], None);
+        assert_eq!(state(), [("bt-testmouse7".to_string(), 70, false)]);
+        app().apply(None, vec![], None);
+        assert_eq!(state(), [("bt-testmouse7".to_string(), 70, true)]);
+        logitech::PRESENT.store(false, Relaxed); // receiver unplugged
+        app().apply(None, vec![], None);
+        assert_eq!(state(), []);
     }
 }

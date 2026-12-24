@@ -58,7 +58,9 @@ Each device can sit on the **taskbar strip** next to the clock, or be **hidden i
 ## Supported devices
 
 - **Bluetooth devices that report a battery level**: keyboards, mice, headphones and earbuds, controllers, pens, speakers. On Windows this is the same level Windows shows in *Settings → Bluetooth & devices*; on Linux, everything UPower lists; on macOS, every Bluetooth device with a battery level.
-- **Wireless receivers on Linux** that the kernel already supports (for example many Logitech receivers) appear through UPower as well.
+- **Game controllers**: Xbox (wireless), PlayStation (DualShock 4, DualSense, DualSense Edge) and Nintendo Switch (Pro Controller, Joy-Con) on Windows, and on Linux through its own drivers. On macOS only when the system reports their battery. On Windows, a PlayStation controller on Bluetooth sends its level only after a game or Steam has used it, or on the cable; Xbox and Switch controllers report only a few steps.
+- **Logitech receivers** (Unifying, Bolt, Lightspeed) on Windows and Linux.
+- **Wireless receivers on Linux** that the kernel already supports appear through UPower as well.
 - **The HS6219 2.4 GHz receiver** (USB ID `32C2:0027`, listed as "2.4G Wireless Receiver") is read directly on all three systems. When its mouse switches to Bluetooth ("BT Mouse"), it stays one device with one history.
 
 Other 2.4 GHz receivers each speak their own protocol. They show up when the system itself reports their battery (as on Linux above), but not otherwise.

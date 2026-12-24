@@ -31,10 +31,15 @@ Install
   Nothing else to install.
 
 What works, and what does not
-  Works: Bluetooth devices that show a percentage in Settings > Bluetooth & devices,
-  and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027).
-  Does not: other 2.4 GHz USB receivers (Logitech, Razer...): Windows does not know
-  their battery level. If the device also has Bluetooth, connect it that way.
+  Works: Bluetooth devices that show a percentage in Settings > Bluetooth & devices;
+  Xbox, PlayStation (DualShock 4, DualSense) and Nintendo Switch controllers; mice and
+  keyboards on a Logitech Unifying, Bolt or Lightspeed receiver; and a mouse on the
+  HS6219 2.4 GHz receiver (USB 32C2:0027).
+  A PlayStation controller on Bluetooth sends its level only after a game or Steam has
+  used it, or on the cable. Xbox and Switch controllers report only a few steps.
+  Does not: other 2.4 GHz USB receivers (Razer, Corsair, headset dongles...): each
+  brand keeps its battery level to its own app. If the device also has Bluetooth,
+  connect it that way.
 
 Uninstall
   Right-click the strip > untick Start with Windows > Exit, then delete the folder

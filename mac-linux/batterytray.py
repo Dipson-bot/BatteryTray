@@ -13,6 +13,7 @@ Usage: batterytray.py           tray icon
        batterytray.py --once    print one reading of every device and exit
        batterytray.py --test    self-test (no hardware needed)
 """
+import json
 import os
 import re
 import subprocess
@@ -96,7 +97,7 @@ def guess_kind(name, hint=""):
     """Device kind from the system's type hint, else from the name (same words as the Windows version)."""
     hint = hint.lower()
     for k, words in (("mouse", ("mouse",)), ("keyboard", ("keyboard",)), ("headset", ("headset", "headphone", "audio")),
-                     ("gamepad", ("gaming", "joystick", "gamepad")), ("phone", ("phone",)), ("pen", ("tablet", "pen"))):
+                     ("gamepad", ("gaming", "joystick", "gamepad", "game controller")), ("speaker", ("speaker",)), ("phone", ("phone",)), ("pen", ("tablet", "pen"))):
         if any(w in hint for w in words):
             return k
     n = f" {name.lower()} "
@@ -105,7 +106,7 @@ def guess_kind(name, hint=""):
         return "keyboard"
     if has("mouse", " mice"):
         return "mouse"
-    if has("controller", "gamepad", "xbox", "dualsense", "dualshock", "joy-con", "8bitdo"):
+    if has("controller", "gamepad", "xbox", "dualsense", "dualshock", "joy-con", "8bitdo", "wireless controller"):
         return "gamepad"
     if has(" pen ", "stylus", "pencil"):
         return "pen"
@@ -257,10 +258,36 @@ def parse_ioreg(out):
     return found
 
 
+def parse_profiler(out):
+    """macOS: connected Bluetooth devices with a battery that ioreg leaves out (headphones, some speakers)."""
+    try:
+        controllers = json.loads(out)["SPBluetoothDataType"]
+        devices = [item for c in controllers for entry in c.get("device_connected", []) for item in entry.items()]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    found = []
+    for name, info in devices:
+        level = lambda part: re.match(r"\d+", str(info.get("device_batteryLevel" + part, "")))
+        # two earbuds: the lower one is the one to charge; the case does not count
+        parts = [int(m[0]) for m in map(level, ("Main", "Left", "Right")) if m]
+        if not parts:
+            continue
+        addr = info.get("device_address", "")
+        specs = [(label, info[k]) for label, k in (("Type", "device_minorType"), ("Bluetooth address", "device_address"),
+                 ("Vendor ID", "device_vendorID"), ("Product ID", "device_productID"), ("Firmware version", "device_firmwareVersion"),
+                 ("Left", "device_batteryLevelLeft"), ("Right", "device_batteryLevelRight"), ("Case", "device_batteryLevelCase")) if info.get(k)]
+        found.append({"key": "dev-" + re.sub(r"[^a-z0-9]", "", (addr or name).lower())[-24:], "name": name,
+                      "kind": guess_kind(name, info.get("device_minorType", "")), "pct": min(parts), "charging": False,
+                      "via": "Bluetooth", "specs": specs})
+    return found
+
+
 def query_system():
     """Battery-powered peripherals the operating system knows about."""
     if sys.platform == "darwin":
-        return parse_ioreg(run("ioreg", "-r", "-l", "-k", "BatteryPercent"))
+        found = parse_ioreg(run("ioreg", "-r", "-l", "-k", "BatteryPercent"))
+        have = {d["key"] for d in found}
+        return found + [d for d in parse_profiler(run("system_profiler", "SPBluetoothDataType", "-json")) if d["key"] not in have]
     if os.name == "nt":
         return []  # the Windows version reads Bluetooth itself
     found = []
@@ -674,8 +701,8 @@ GUIDE_TEXT = [
     ("In the menu bar" if MAC else "In the system tray",
      "The icon shows the lowest battery of all your devices, the one to charge first. Click it for every device, this window, Refresh and Quit."
      + ("" if MAC else " No icon on Fedora or another GNOME desktop? Open the Extensions app, turn on \"AppIndicator and KStatusNotifierItem Support\", then log out and in.")),
-    ("What works", ("Every Bluetooth device that tells macOS its battery level: keyboards, mice, trackpads, headphones, controllers." if MAC else
-                    "Every wireless device whose battery Linux knows (UPower): most Bluetooth devices and many wireless receivers.")
+    ("What works", ("Every Bluetooth device that tells macOS its battery level: keyboards, mice, trackpads, headphones, speakers. Game controllers appear when macOS reports their battery." if MAC else
+                    "Every wireless device whose battery Linux knows (UPower): most Bluetooth devices, Xbox, PlayStation and Nintendo Switch controllers, and many wireless receivers, such as Logitech's.")
      + " Also a mouse on the HS6219 2.4 GHz receiver (USB ID 32C2:0027)."),
     ("What does not work", "Other 2.4 GHz USB receivers that the system itself cannot read. If the device also has Bluetooth, connect it that way. Wired devices have no battery to show."),
     ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE. "
@@ -1074,6 +1101,21 @@ def self_test():
       "DeviceAddress" = "aa-bb-cc-dd-ee-ff"
     }
 '''
+    prof = json.dumps({"SPBluetoothDataType": [{"device_connected": [
+        {"My Buds": {"device_address": "A1:B2:C3:D4:E5:F7", "device_minorType": "Headphones", "device_batteryLevelLeft": "80%",
+                     "device_batteryLevelRight": "75%", "device_batteryLevelCase": "10%"}},
+        {"Box": {"device_minorType": "Speaker", "device_batteryLevelMain": "60%"}}, {"Silent": {"device_minorType": "Mouse"}}]}]})
+    assert [(d["name"], d["kind"], d["pct"]) for d in parse_profiler(prof)] == [("My Buds", "headset", 75), ("Box", "speaker", 60)]
+    assert parse_profiler("") == parse_profiler("[]") == []
+    pad = parse_upower("/org/freedesktop/UPower/devices/gaming_input_ps_controller_battery_a1ob2oc3od4oe5of6", """
+  native-path:          ps-controller-battery-a1:b2:c3:d4:e5:f6
+  model:                DualSense Wireless Controller
+  power supply:         no
+  gaming-input
+    state:               discharging
+    percentage:          55%
+""")
+    assert (pad["kind"], pad["pct"], pad["charging"]) == ("gamepad", 55, False), pad
     m = parse_ioreg(ioreg)
     assert [(x["key"], x["name"], x["kind"], x["pct"]) for x in m] == [("dev-aabbccddeeff", "Magic Keyboard", "keyboard", 64)], m
     assert ("Bluetooth address", "aa-bb-cc-dd-ee-ff") in m[0]["specs"], m[0]["specs"]
