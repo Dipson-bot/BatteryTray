@@ -810,6 +810,13 @@ class Window:
             text = text[:-1]
         return text.rstrip() + "…"
 
+    def fit_text(self, x, y, text, size, bold, room, fill):
+        """One line in the largest font that fits, down to 7; cut only below that."""
+        while size > 7 and self.tkfont.Font(root=self.root, font=self.font(size, bold)).measure(text) > room:
+            size -= 1
+        font = self.font(size, bold)
+        self.c.create_text(x, y, text=self.fit(text, font, room), anchor="nw", fill=fill, font=font)
+
     def rrect(self, x0, y0, x1, y1, r, fill):
         r = min(r, (x1 - x0) / 2, (y1 - y0) / 2)
         pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
@@ -917,8 +924,8 @@ class Window:
                 tx = x0 + i * (tw + 12)
                 self.rrect(tx, y, tx + tw, y + 88, 10, tile)
                 c.create_text(tx + 14, y + 12, text=label, anchor="nw", fill=dim, font=self.font(9, True))
-                c.create_text(tx + 14, y + 30, text=self.fit(v, self.font(16, True), tw - 24), anchor="nw", fill=fg, font=self.font(16, True))
-                c.create_text(tx + 14, y + 62, text=self.fit(sub, self.font(10), tw - 24), anchor="nw", fill=dim, font=self.font(10))
+                self.fit_text(tx + 14, y + 30, v, 16, True, tw - 24, fg)
+                self.fit_text(tx + 14, y + 62, sub, 10, False, tw - 24, dim)
             y += 108
             c.create_text(x0, y, text="Battery history", anchor="nw", fill=fg, font=self.font(12, True))
             bx = x1
