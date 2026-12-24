@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 20
     defaults: { run: { working-directory: windows-rust, shell: pwsh } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - name: Starts, reads devices without error, stays running and opens one window
@@ -28,12 +28,12 @@ jobs:
   macos:
     strategy:
       fail-fast: false
-      matrix: { os: [macos-14, macos-15] }
+      matrix: { os: [macos-15, macos-15-intel, macos-26] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env: { PATH_PY: /usr/bin/python3 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Self-test on the Python that macOS ships
         run: $PATH_PY --version && $PATH_PY mac-linux/batterytray.py --test
       - name: Install, menu bar icon stays running, window draws
@@ -42,8 +42,11 @@ jobs:
           sleep 10
           pgrep -fl batterytray.py
           app="$HOME/Library/Application Support/BatteryTray"
-          "$app/venv/bin/python" mac-linux/window_check.py
+          "$app/venv/bin/python" mac-linux/window_check.py --save
       - run: bash mac-linux/install-macos.sh --uninstall
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: "window-${{ matrix.os }}", path: window.png, if-no-files-found: ignore }
 
   linux:
     strategy:
@@ -53,7 +56,7 @@ jobs:
     container: ${{ matrix.image }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Tools a desktop already has
         run: |
           if command -v apt-get; then apt-get update -q; apt-get install -yq sudo udev xvfb dbus-x11 procps
@@ -68,7 +71,10 @@ jobs:
           bash mac-linux/install-linux.sh
           sleep 8
           pgrep -fa batterytray.py
-          "$HOME/.local/share/batterytray/venv/bin/python" mac-linux/window_check.py
+          "$HOME/.local/share/batterytray/venv/bin/python" mac-linux/window_check.py --save
           bash mac-linux/install-linux.sh --uninstall
           X
           xvfb-run -a dbus-run-session bash /tmp/run.sh
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: "window-${{ strategy.job-index }}", path: window.png, if-no-files-found: ignore }
