@@ -1,0 +1,31 @@
+"""Draws the BatteryTray window, tray image and menu text with sample devices and fails on any error (used by the checks)."""
+import tempfile
+import batterytray as b
+
+b.DATA_DIR = tempfile.mkdtemp()  # never the real history
+b.query_dongle = lambda: (80, True, True)
+b.receiver_specs = lambda: [("Receiver", "sample")]
+b.query_system = lambda: [
+    {"key": "dev-1", "name": "Sample Keyboard", "kind": "keyboard", "pct": 53, "charging": False, "via": "Bluetooth", "specs": [("Model", "x")]},
+    {"key": "dev-2", "name": "Sample Buds", "kind": "headset", "pct": 12, "charging": False, "via": "Bluetooth", "specs": []}]
+app = b.App()
+app.poll()  # records, like the tray icon
+assert [d.pct for d in app.ordered()] == [80, 12, 53], [(d.name, d.pct) for d in app.ordered()]
+assert app.image().size == (64, 64) and all(d.lines() for d in app.ordered())
+w = b.Window()
+errors = []
+w.root.report_callback_exception = lambda *e: errors.append(e)
+w.root.after(3000, w.root.quit)
+w.root.mainloop()
+for d in w.app.ordered():
+    w.selected = d.key
+    w.draw()
+    w.root.update()
+    assert len(w.c.find_all()) > 80, "the window is empty"
+if errors:
+    raise errors[0][1]
+if "--save" in __import__("sys").argv:
+    from PIL import ImageGrab
+    x, y = w.root.winfo_rootx(), w.root.winfo_rooty()
+    ImageGrab.grab((x, y, x + w.c.winfo_width(), y + w.c.winfo_height())).save("window.png")
+print("window ok, Tk", w.tk.TkVersion)

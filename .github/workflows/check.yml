@@ -1,0 +1,74 @@
+# Builds and tests BatteryTray on every system it supports.
+name: check
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2022, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults: { run: { working-directory: windows-rust, shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Starts, reads devices without error, stays running and opens one window
+        run: |
+          $exe = "target/release/BatteryTray.exe"
+          Start-Process $exe -ArgumentList '--snapshot', 'snap' -Wait
+          $p = Start-Process $exe -PassThru; Start-Sleep 8; $p.Refresh()
+          if ($p.HasExited) { throw "exited with $($p.ExitCode)" }
+          if (Test-Path "$env:TEMP/BatteryTray-errors.log") { Get-Content "$env:TEMP/BatteryTray-errors.log"; throw 'errors logged' }
+          "private memory {0:N1} MB" -f ($p.PrivateMemorySize64 / 1MB)
+          Stop-Process -Id $p.Id
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-14, macos-15] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env: { PATH_PY: /usr/bin/python3 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self-test on the Python that macOS ships
+        run: $PATH_PY --version && $PATH_PY mac-linux/batterytray.py --test
+      - name: Install, menu bar icon stays running, window draws
+        run: |
+          bash mac-linux/install-macos.sh
+          sleep 10
+          pgrep -fl batterytray.py
+          app="$HOME/Library/Application Support/BatteryTray"
+          "$app/venv/bin/python" mac-linux/window_check.py
+      - run: bash mac-linux/install-macos.sh --uninstall
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix: { image: ["ubuntu:22.04", "ubuntu:24.04", "fedora:latest"] }
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools a desktop already has
+        run: |
+          if command -v apt-get; then apt-get update -q; apt-get install -yq sudo udev xvfb dbus-x11 procps
+          else dnf install -yq sudo systemd-udev xorg-x11-server-Xvfb dbus-x11 procps-ng; fi
+          mkdir -p /etc/udev/rules.d
+          command -v udevadm && ! udevadm control --reload 2>/dev/null && printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/udevadm && chmod +x /usr/local/bin/udevadm || true
+      - name: Install, tray icon stays running, window draws
+        shell: bash
+        run: |
+          cat > /tmp/run.sh <<'X'
+          set -e
+          bash mac-linux/install-linux.sh
+          sleep 8
+          pgrep -fa batterytray.py
+          "$HOME/.local/share/batterytray/venv/bin/python" mac-linux/window_check.py
+          bash mac-linux/install-linux.sh --uninstall
+          X
+          xvfb-run -a dbus-run-session bash /tmp/run.sh

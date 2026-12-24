@@ -25,7 +25,8 @@ VID, PID = 0x32C2, 0x0027
 BT_MOUSE = os.environ.get("BATTERYTRAY_BT_NAME", "BT Mouse")  # Bluetooth name of the receiver's mouse
 POLL_S = 20
 LOW = 15
-CHARGE_RISE = 5  # a rise this big (or the charging flag) means a charge; smaller rises are reading noise
+CHARGE_RISE = 10  # a rise this big (or the charging flag) means a charge; smaller rises are reading noise
+SETTLE = timedelta(minutes=30)
 
 
 def step_of(pts):
@@ -37,6 +38,31 @@ def step_of(pts):
 def rise_for(pts):
     """Devices in 10%/20% steps flip between two levels: a charge must be at least two of their steps."""
     return max(CHARGE_RISE, 2 * step_of(pts))
+
+
+def settled(pts):
+    """The level the device really had at each reading: the median over the time around it. Some keyboards swing 10%
+    within seconds and some mice report a wrong level for a moment after connecting; learning from single readings
+    would see a charge in every swing. Devices with coarse steps only flip between neighbours and may drain within
+    an hour (earbuds), so they get a short window. Sessions (gaps over 30 min) are not mixed."""
+    window = timedelta(minutes=5) if step_of(pts) >= 5 else SETTLE
+    gaps = [(b.t - a.t).total_seconds() for a, b in zip(pts, pts[1:])]
+    weight = [max(1, min(600, g)) for g in gaps] + [20]
+    out = []
+    for i, p in enumerate(pts):
+        a = b = i
+        while a > 0 and gaps[a - 1] <= 1800 and p.t - pts[a - 1].t <= window:
+            a -= 1
+        while b + 1 < len(pts) and gaps[b] <= 1800 and pts[b + 1].t - p.t <= window:
+            b += 1
+        near = sorted((pts[k].pct, weight[k]) for k in range(a, b + 1))
+        half, total = sum(w for _, w in near) / 2, 0
+        for pct, w in near:
+            total += w
+            if total >= half:
+                break
+        out.append(Point(p.t, pct, p.charging, p.active))
+    return out
 
 if sys.platform == "darwin":
     DATA_DIR = os.path.expanduser("~/Library/Application Support/BatteryTray")
@@ -247,6 +273,10 @@ def ticks(t):
     return int(t.timestamp() * 1e7) + EPOCH_TICKS
 
 
+def from_ticks(n):
+    return datetime.fromtimestamp((int(n) - EPOCH_TICKS) / 1e7, timezone.utc)
+
+
 def line(p):
     return f"{ticks(p.t)},{p.pct},{1 if p.charging else 0},{p.active}\n"
 
@@ -260,50 +290,55 @@ class History:
         # lifetime counters (not limited to the 7 days of points): charges seen, % discharged since tracking began
         self.since, self.charges, self.discharged = datetime.now(timezone.utc), 0, 0
         self.low = -1  # lowest level since the last charge: only new lows count as used, so flipping levels count once
-        if self.file:
-            self.load_stats()
+        self.counted = None  # readings up to here are in the counters; one is counted once those around it are known
+        # counters from before version 3 took noise for charges: start again from the readings still on disk
+        if not (self.file and self.load_stats()) and self.points:
+            self.since = self.points[0].t
+        self.settle()
 
     def load_stats(self):
         try:
             with open(self.stats_file, encoding="utf-8") as f:
                 kv = dict(ln.strip().split("=", 1) for ln in f if "=" in ln)
-            self.since = datetime.fromtimestamp((int(kv["since"]) - EPOCH_TICKS) / 1e7, timezone.utc)
-            self.charges, self.discharged = int(kv["charges"]), int(kv["discharged"])
-            self.low = int(kv.get("low", -1))
-            # counters from older versions counted flips between two levels: recount when the whole history is here
-            if "v" not in kv and self.points and self.points[0].t <= self.since + timedelta(seconds=1):
-                self.recount()
-        except (OSError, KeyError, ValueError):
-            self.recount()  # first run with counters: start them from the history already recorded
+            if kv.get("v") != "3":
+                return False
+            since, counted = from_ticks(kv["since"]), from_ticks(kv["counted"]) if int(kv["counted"]) else None
+            self.charges, self.discharged, self.low = int(kv["charges"]), int(kv["discharged"]), int(kv["low"])
+            self.since, self.counted = since, counted
+            return True
+        except (OSError, KeyError, ValueError, OverflowError):
+            self.charges, self.discharged, self.low = 0, 0, -1
+            return False
 
-    def recount(self):
-        self.charges = self.discharged = 0
-        self.low = -1
-        if self.points:
-            self.since = self.points[0].t
-        for i in range(1, len(self.points)):
-            self.count(self.points[:i], self.points[i])
-        if self.points and self.stats_file:
-            self.save_stats()
+    def settle(self):
+        """Works out the settled levels (what everything is learned from) and counts the readings old enough to be sure of."""
+        self.levels = settled(self.points)
+        self.count_until(datetime.now(timezone.utc) - SETTLE)
 
-    def count(self, prev, p):
-        """prev = the readings before p, oldest first."""
-        last = prev[-1]
-        if self.low < 0:
-            self.low = min(x.pct for x in prev)
-        if (p.charging and not last.charging) or (not last.charging and p.pct - self.low >= rise_for(prev + [p])):
-            self.charges += 1
-            self.low = p.pct
-        elif not p.charging and p.pct < self.low:
-            self.discharged += self.low - p.pct
-            self.low = p.pct
-        elif p.charging:
-            self.low = p.pct
+    def count_until(self, end):
+        rise = rise_for(self.points)
+        for i, p in enumerate(self.levels):
+            if self.counted and p.t <= self.counted:
+                continue
+            if p.t > end:
+                break
+            if self.low < 0:
+                self.low = p.pct
+            if not (i and self.levels[i - 1].charging) and (p.charging or p.pct - self.low >= rise):
+                self.charges += 1
+                self.low = p.pct
+            elif p.charging:
+                self.low = p.pct
+            elif p.pct < self.low:
+                self.discharged += self.low - p.pct
+                self.low = p.pct
+            self.counted = p.t
 
     def save_stats(self):
         try:
             with open(self.stats_file, "w", encoding="utf-8") as f:
-                f.write(f"v=2\nsince={ticks(self.since)}\ncharges={self.charges}\ndischarged={self.discharged}\nlow={self.low}\n")
+                f.write(f"v=3\nsince={ticks(self.since)}\ncharges={self.charges}\ndischarged={self.discharged}\n"
+                        f"counted={ticks(self.counted) if self.counted else 0}\nlow={self.low}\n")
         except OSError:
             pass
 
@@ -316,7 +351,7 @@ class History:
                     p = ln.strip().split(",")
                     if len(p) not in (3, 4):
                         continue
-                    t = datetime.fromtimestamp((int(p[0]) - EPOCH_TICKS) / 1e7, timezone.utc)
+                    t = from_ticks(p[0])
                     if t > cut:
                         pts.append(Point(t, int(p[1]), p[2] == "1", int(p[3]) if len(p) == 4 else 0))
         except (OSError, ValueError, TypeError):
@@ -331,9 +366,8 @@ class History:
             return
         p = Point(now, pct, charging, self.pending_active)
         self.pending_active = 0
-        if last:
-            self.count(self.points, p)
         self.points.append(p)
+        self.settle()
         if not self.file:
             return
         try:
@@ -342,6 +376,7 @@ class History:
             cut = now - timedelta(days=7)
             if len(self.points) == 1 or self.points[0].t < cut:  # rewrite now and then to drop old points
                 self.points = [x for x in self.points if x.t >= cut]
+                self.levels = [x for x in self.levels if x.t >= cut]
                 with open(self.file, "w", encoding="utf-8") as f:
                     f.writelines(line(x) for x in self.points)
             else:
@@ -419,7 +454,7 @@ class Device:
         state = "charging" if self.charging else "asleep" if self.asleep else self.via
         kind = "" if self.name.lower() == KIND_NAMES[self.kind].lower() else f" ({KIND_NAMES[self.kind]})"
         out = [f"{self.name}{kind}: {self.pct}% · {state}"]
-        per_use, per_hour = rates(self.hist.points)
+        per_use, per_hour = rates(self.hist.levels)
         if self.charging or self.asleep:
             pass
         elif per_use and per_hour:
@@ -432,7 +467,7 @@ class Device:
             out.append(f"Full charge: {fmt_use(100 / per_use)} of use (~{fmt_hours(100 / per_hour)})")
         elif per_hour:
             out.append(f"Full charge: about {fmt_hours(100 / per_hour)}")
-        c = last_full_cycle(self.hist.points)
+        c = last_full_cycle(self.hist.levels)
         out.append("Last full charge: not measured yet (charge to 100%)" if c is None else
                    f"Last full charge: {c[0].pct}% → {c[1].pct}% in {fmt_hours((c[1].t - c[0].t).total_seconds() / 3600)}"
                    + (f", {fmt_use(c[2])} of use" if c[2] > 0 else ""))
@@ -710,12 +745,12 @@ class Window:
                 if part > 0:
                     self.rrect(sx, y, sx + max(6, seg * part), y + 10, 4, acc)
             y += 30
-            per_use, per_hour = rates(dev.hist.points)
+            per_use, per_hour = rates(dev.hist.levels)
             h = dev.hist
             tiles = [
                 ("TIME LEFT", "Charging" if dev.charging else f"{fmt_use(dev.pct / per_use)} of use" if per_use and per_hour
                  else fmt_hours(dev.pct / per_hour) if per_hour else "Learning…",
-                 "" if dev.charging else f"≈ {fmt_hours(dev.pct / per_hour)} at your pace" if per_use and per_hour
+                 "" if dev.charging else f"≈ {fmt_hours(dev.pct / per_hour)} from now" if per_use and per_hour
                  else "at your usual pace" if per_hour else "after a 30 min drop"),
                 ("FULL CHARGE", f"{fmt_use(100 / per_use)} of use" if per_use else fmt_hours(100 / per_hour) if per_hour else "Learning…",
                  f"≈ {fmt_hours(100 / per_hour)} per charge" if per_use and per_hour else "improves every cycle"),
@@ -754,7 +789,7 @@ class Window:
 
             def pt(t, p):
                 return (now_x + (t - now).total_seconds() / 3600 / self.range * (now_x - left), bot - (bot - top) * max(0, min(100, p)) / 100)
-            pts = [q for q in h.points if q.t >= now - timedelta(hours=self.range)]
+            pts = [q for q in h.levels if q.t >= now - timedelta(hours=self.range)]
             runs = []
             for i, q in enumerate(pts):
                 if i == 0 or q.t - pts[i - 1].t > timedelta(minutes=30):
@@ -776,7 +811,7 @@ class Window:
             c.create_text(now_x, bot + 8, text="now", anchor="n", fill=dim, font=self.font(9))
             c.create_text(right, bot + 8, text="forecast", anchor="ne", fill=dim, font=self.font(9))
             y += ch + 48
-            cyc = last_full_cycle(h.points)
+            cyc = last_full_cycle(h.levels)
             life = [("Drain per hour of use", f"{per_use:.1f}%" if per_use else "learning"),
                     ("Drain per day", f"{per_hour * 24:.1f}%" if per_hour else "learning"),
                     ("Last full charge", f"{cyc[0].pct}% → {cyc[1].pct}% in {fmt_hours((cyc[1].t - cyc[0].t).total_seconds() / 3600)}" if cyc else "not measured yet"),
@@ -845,7 +880,7 @@ def self_test():
     assert (a.pct, b.pct, round(u)) == (100, 40, 12)
     def counts(levels, charging=()):
         h = History(points=[Point(now - timedelta(hours=len(levels) - i), v, i in charging) for i, v in enumerate(levels)])
-        h.recount()
+        h.count_until(now)
         return h.charges, h.discharged
     assert counts([90, 80, 100, 95], charging=(2,)) == (1, 15), counts([90, 80, 100, 95], charging=(2,))
     assert counts([60, 50, 60, 50, 60, 50]) == (0, 10), counts([60, 50, 60, 50, 60, 50])  # 10% steps flipping
@@ -856,6 +891,11 @@ def self_test():
     assert abs(rates(noisy)[1] - 1) < 0.01
     steps = [Point(now - timedelta(days=5), 100, False), Point(now - timedelta(days=3), 80, False), Point(now, 80, False)]
     assert abs(rates(steps)[1] - 20 / 48) < 0.001
+    # a keyboard draining 60 -> 53 over 10 h whose readings jump up to 12% for a poll or two is not being charged
+    swing = [0, 0, 0, 5, 0, -7, 0, 0, 3, 12, 0, -3]
+    h = History(points=[Point(now - timedelta(minutes=600 - m), 60 - m * 7 // 600 + swing[m % 12], False) for m in range(600)])
+    h.count_until(now)
+    assert h.charges == 0 and 5 <= h.discharged <= 10, (h.charges, h.discharged)
     t = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
     assert line(Point(t, 80, False, 30)) == f"{ticks(t)},80,0,30\n"
     assert datetime.fromtimestamp((ticks(t) - EPOCH_TICKS) / 1e7, timezone.utc) == t
