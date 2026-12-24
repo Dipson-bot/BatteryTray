@@ -903,18 +903,18 @@ def self_test():
     assert guess_kind("BT5.0 KB") == "keyboard" and guess_kind("MX Keys") == "keyboard"
     assert guess_kind("Pixel Buds Pro") == "headset" and guess_kind("Open Gear") == "other"
     assert guess_kind("Whatever", "gaming") == "gamepad"
-    sample = """  native-path:          /org/bluez/hci0/dev_F4_EE_25_FB_69_1A
+    sample = """  native-path:          /org/bluez/hci0/dev_A1_B2_C3_D4_E5_F6
   model:                BT5.0 KB
-  serial:               F4:EE:25:FB:69:1A
+  serial:               A1:B2:C3:D4:E5:F6
   power supply:         no
   updated:              Fri 27 Nov 2026
   keyboard
     present:             yes
     percentage:          83%
 """
-    k = parse_upower("/org/freedesktop/UPower/devices/keyboard_dev_F4_EE_25_FB_69_1A", sample)
-    assert (k["name"], k["kind"], k["pct"], k["via"], k["key"]) == ("BT5.0 KB", "keyboard", 83, "Bluetooth", "dev-f4ee25fb691a"), k
-    assert ("Serial / address", "F4:EE:25:FB:69:1A") in k["specs"], k["specs"]
+    k = parse_upower("/org/freedesktop/UPower/devices/keyboard_dev_A1_B2_C3_D4_E5_F6", sample)
+    assert (k["name"], k["kind"], k["pct"], k["via"], k["key"]) == ("BT5.0 KB", "keyboard", 83, "Bluetooth", "dev-a1b2c3d4e5f6"), k
+    assert ("Serial / address", "A1:B2:C3:D4:E5:F6") in k["specs"], k["specs"]
     assert parse_upower("/org/freedesktop/UPower/devices/battery_BAT0", "  power supply:         yes\n    percentage:  50%\n") is None
     ioreg = '''+-o AppleDeviceManagementHIDEventService  <class AppleDeviceManagementHIDEventService>
     {
