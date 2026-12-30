@@ -71,6 +71,7 @@ EOF
 
 echo "4/4 Starting"
 launchctl unload "$plist" 2>/dev/null || true
+pkill -f "$app/batterytray.py" || true   # after an update it no longer belongs to launchd
 launchctl load "$plist"
 echo
 echo "Done. Reading now:"

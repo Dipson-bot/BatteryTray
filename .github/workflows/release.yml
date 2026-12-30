@@ -1,0 +1,87 @@
+# Publishes a version: push a tag like v1.2.3. Nothing is public until every check has passed and every file is there.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs: { version: "${{ steps.v.outputs.version }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        name: The tag, windows-rust/Cargo.toml and RELEASE-NOTES.md name the same version
+        run: |
+          v="$(sed -n 's/^version = "\(.*\)"$/\1/p' windows-rust/Cargo.toml | head -1)"
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $v"; exit 1; }
+          [ "$(head -1 RELEASE-NOTES.md | tr -d '\r')" = "# $v" ] || { echo "::error::RELEASE-NOTES.md must start with: # $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: version
+    uses: ./.github/workflows/check.yml
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env: { VERSION: "${{ needs.version.outputs.version }}" }
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --release --locked
+        working-directory: windows-rust
+      - name: It is that version and runs; pack it
+        run: |
+          mkdir out, BatteryTray | Out-Null
+          Copy-Item windows-rust/target/release/BatteryTray.exe out/
+          $p = Start-Process out/BatteryTray.exe -ArgumentList '--self-test', $env:VERSION -PassThru -Wait
+          if ($p.ExitCode) { throw "self-test: $($p.ExitCode)" }
+          Copy-Item out/BatteryTray.exe, windows-rust/README.txt, LICENSE BatteryTray/
+          Compress-Archive BatteryTray out/BatteryTray-Windows-x64.zip
+      - uses: actions/upload-artifact@v5
+        with: { name: files-windows, path: out/*, if-no-files-found: error }
+
+  mac-linux:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env: { VERSION: "${{ needs.version.outputs.version }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Put the version in and pack it
+        run: |
+          sed -i "s/^VERSION = \"dev\"  #.*/VERSION = \"$VERSION\"/" mac-linux/batterytray.py
+          grep -qx "VERSION = \"$VERSION\"" mac-linux/batterytray.py
+          python3 -B mac-linux/batterytray.py --test
+          mkdir out BatteryTray-mac-linux
+          cp LICENSE mac-linux/{70-batterytray.rules,README.txt,batterytray.png,batterytray.py,install-linux.sh,install-macos.sh} BatteryTray-mac-linux/
+          chmod 755 BatteryTray-mac-linux/*.{py,sh}
+          cp mac-linux/batterytray.py out/
+          zip -r out/BatteryTray-mac-linux.zip BatteryTray-mac-linux
+      - uses: actions/upload-artifact@v5
+        with: { name: files-mac-linux, path: out/*, if-no-files-found: error }
+
+  publish:
+    needs: [check, windows, mac-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { pattern: files-*, path: out, merge-multiple: true }
+      - name: Draft release
+        run: |
+          tail -n +2 RELEASE-NOTES.md > notes.md
+          gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag --title "BatteryTray ${GITHUB_REF_NAME#v}" --notes-file notes.md
+      - name: Publish it when GitHub lists every file as it was built
+        run: |
+          (cd out && for f in BatteryTray-Windows-x64.zip BatteryTray-mac-linux.zip BatteryTray.exe batterytray.py; do echo "$f $(stat -c %s "$f") sha256:$(sha256sum "$f" | cut -d' ' -f1)"; done) | LC_ALL=C sort > built
+          gh release view "$GITHUB_REF_NAME" --json assets -q '.assets[] | "\(.name) \(.size) \(.digest)"' | LC_ALL=C sort > listed
+          diff built listed
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

@@ -35,6 +35,7 @@ Hover a device on the taskbar for a quick card:
 | Device details (firmware, IDs, manufacturer, polling rate…) | ✓ | ✓ | ✓ |
 | Hover card, drag to reorder or to hide behind ^ | ✓ | – | – |
 | Disconnect and Connect a device, Bluetooth on or off | ✓ | – | – |
+| Updates itself | ✓ | ✓ | ✓ |
 | Starts at sign-in | ✓ (one click) | ✓ (installer) | ✓ (installer) |
 
 ### The window
@@ -59,7 +60,7 @@ Each device can sit on the **taskbar strip** next to the clock, or be **hidden i
 - **Connect one:** paired devices that are not connected are listed in the window under **Not connected**; click **Connect** there or in the right-click menu. A headset must be switched on and in range. Keyboards, mice and controllers connect by themselves when you switch them on.
 - **Bluetooth on or off:** the **Bluetooth** switch at the bottom left of the window, the same as the one in Windows.
 - **Taskbar or tray, per device:** the **On the taskbar** switch next to the device's name in the window.
-- **Click** a device (strip or tray) to open the window on it; **hover** for its card, which stays open while you point at it (turn off **Hover card stays open** in the window or the menu to have it close at once); **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Quick guide, Refresh and Exit.
+- **Click** a device (strip or tray) to open the window on it; **hover** for its card, which stays open while you point at it (turn off **Hover card stays open** in the window or the menu to have it close at once); **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Quick guide, Refresh, Updates and Exit.
 
 ## Supported devices
 
@@ -116,6 +117,18 @@ It also adds **BatteryTray.app** to the Applications folder in your home folder,
 
 On macOS and Linux the menu bar / tray icon shows the **lowest** battery of all your devices (the one to charge first); click it for every device's level and estimates, or **Open BatteryTray** for the window.
 
+## Updates
+
+From version 2.2.0 on, BatteryTray updates itself. It asks GitHub for a new version shortly after it starts and then every 2 hours, downloads it, compares its size and SHA-256 with what GitHub lists, and tries it out. It is installed at a moment when BatteryTray is not in use; the old version closes only after the new one has shown that it works, otherwise it is put back.
+
+In the menu (on Windows under **Updates**):
+
+- **Check for updates** looks right away.
+- **Update to v… now** appears when a new version is ready.
+- **Update by itself** turns the automatic checks off or on.
+
+BatteryTray must be in a folder you can write to. If a new version needs more system parts on macOS or Linux, it does not install itself; run the installer from the new download then.
+
 ## How the estimates work
 
 - Every 20 seconds BatteryTray reads each device's level and whether it is in use (awake on the 2.4 GHz receiver, connected over Bluetooth).
@@ -141,7 +154,7 @@ The percentage itself comes from the device. Many devices estimate it from the b
 
 ## Privacy
 
-BatteryTray works entirely offline. It never connects to the internet, and its history stays in small files on your computer:
+BatteryTray connects to the internet only to look for and download updates from this repository on GitHub, which sees your IP address as for any download. It sends nothing about you or your devices. With **Update by itself** off, it connects only when you click **Check for updates**. Its history stays in small files on your computer:
 
 - Windows: `%LOCALAPPDATA%\BatteryTray\`
 - macOS: `~/Library/Application Support/BatteryTray/`
@@ -175,6 +188,16 @@ Your battery history is kept unless you delete the folder listed under Privacy.
   ```
   The program is `target\release\BatteryTray.exe`. `cargo test` runs the tests; `BatteryTray.exe --snapshot <folder>` saves the strip, each device's card, the window and the guide as PNG images.
 - **macOS / Linux:** `mac-linux/batterytray.py` is a single Python 3 file (needs `hidapi`, `pystray`, `pillow`, and Tkinter for the window). `python3 batterytray.py --window` opens the window; `--test` runs the self-test.
+
+- **Update test:** `python tests/update_test.py` really updates an old test version to a new one from a fake release server on your computer.
+
+### Publish a new version
+
+1. Change `version` in `windows-rust/Cargo.toml`, the only place that has it, and run `cargo check` in `windows-rust` (it updates `Cargo.lock`).
+2. Write what is new in `RELEASE-NOTES.md`. Its first line is `# ` and the version.
+3. Commit and push, then push the tag: `git tag v1.2.3` and `git push origin v1.2.3`.
+
+GitHub then tests and builds everything, fills a draft release, and publishes it only when every file is there. Installed copies update within about 2 hours. If something fails, nothing is published.
 
 ## License
 

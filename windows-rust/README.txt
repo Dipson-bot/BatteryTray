@@ -44,6 +44,12 @@ What works, and what does not
   brand keeps its battery level to its own app. If the device also has Bluetooth,
   connect it that way.
 
+Updates
+  BatteryTray looks for a new version on GitHub every 2 hours and installs it when it
+  is not in use. Right-click a device > Updates: "Check for updates", "Update by
+  itself" (untick to turn it off) and the version. Keep it in a folder you can write to.
+  It sends nothing about you or your devices.
+
 Uninstall
   Right-click the strip > untick Start with Windows > Exit, then delete the folder
   and the BatteryTray shortcut in the Start menu.

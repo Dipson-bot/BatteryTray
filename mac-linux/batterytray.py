@@ -13,6 +13,7 @@ Usage: batterytray.py           tray icon
        batterytray.py --once    print one reading of every device and exit
        batterytray.py --test    self-test (no hardware needed)
 """
+import hashlib
 import json
 import os
 import re
@@ -20,8 +21,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
+VERSION = "dev"  # put in when a release is made, from windows-rust/Cargo.toml; "dev" never updates itself
 VID, PID = 0x32C2, 0x0027
 BT_MOUSE = os.environ.get("BATTERYTRAY_BT_NAME", "BT Mouse")  # Bluetooth name of the receiver's mouse
 POLL_S = 20
@@ -526,9 +529,234 @@ class Device:
         return ("Charging", "") if self.charging else left, full
 
 
+# ---- updates ---------------------------------------------------------------------------------------------
+# From this repository's GitHub releases: a newer batterytray.py is downloaded over https, its size and SHA-256 are
+# checked, it is tried out and swapped in. The old one closes only after the new one has shown that it works.
+
+API = "https://api.github.com/repos/Dipson-bot/BatteryTray/releases/latest"
+DOWNLOADS = "https://github.com/Dipson-bot/BatteryTray/releases/download/"
+UPDATE_FIRST, UPDATE_EVERY, UPDATE_RETRY = 20, 2 * 3600, 600  # seconds; GitHub allows 60 requests an hour per internet connection
+UPDATE_TRIES = 3  # for one version, then only by hand
+ME = os.path.abspath(__file__)
+
+
+def version_of(s):
+    """"v1.10.0" as numbers; anything else, such as "1.2.3-beta" or "dev", is None."""
+    m = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", s)
+    return tuple(map(int, m.groups())) if m else None
+
+
+def read_release(r, mine):
+    """What GitHub's answer means: None (nothing newer), or (version, url, size, sha256) with url None if there is no file that can be checked."""
+    tag = r["tag_name"]
+    new = version_of(tag)
+    if r["draft"] or r["prerelease"] or not new or new <= version_of(mine):
+        return None
+    a = next((a for a in r["assets"] if a["name"] == "batterytray.py"), {})
+    url, size, digest = a.get("browser_download_url"), a.get("size") or 0, a.get("digest") or ""
+    good = url == f"{DOWNLOADS}{tag}/batterytray.py" and 0 < size < 10 << 20 and re.fullmatch("sha256:[0-9a-f]{64}", digest)
+    return tag.lstrip("v"), url if good else None, size, digest[7:]
+
+
+def is_genuine(data, size, sha256):
+    return len(data) == size and hashlib.sha256(data).hexdigest() == sha256
+
+
+class SafeRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise OSError("redirect away from https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, most):
+    import ssl
+    ctx = ssl.create_default_context()
+    if os.path.exists("/etc/ssl/cert.pem"):  # python.org's Python for macOS comes without certificates
+        ctx.load_verify_locations("/etc/ssl/cert.pem")
+    opener = urllib.request.build_opener(SafeRedirects, urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(urllib.request.Request(url, headers={"User-Agent": "BatteryTray"}), timeout=30) as r:
+        return r.read(most + 1)
+
+
+def swap(file, new, start):
+    """Puts new in the place of file and starts it; when that fails, everything is as before."""
+    old = file + ".old"
+    try:
+        os.replace(file, old)
+        os.replace(new, file)
+        if start(file):
+            return True
+    except OSError:
+        pass
+    if os.path.exists(old):
+        os.replace(old, file)
+    if os.path.exists(new):
+        os.remove(new)
+    return False
+
+
+def start_new(file):
+    """Starts the new version next to this one and waits until it says that it works. It then waits for this one to close."""
+    p = subprocess.Popen([sys.executable, file, "--updated"], stdout=subprocess.PIPE, start_new_session=True)  # own session: launchd ends the rest of this one
+    stop = threading.Timer(60, p.kill)
+    stop.start()
+    works = any(line.strip() == b"works" for line in iter(p.stdout.readline, b""))  # after the self-test's own line
+    stop.cancel()
+    if not works:
+        p.kill()
+        p.wait()
+    return works
+
+
+def take_over():
+    """In the new version: reads the devices once, tells the old one that it works, and waits until that has closed."""
+    parent = os.getppid()
+    try_out(VERSION)
+    query_dongle(), query_system()
+    print("works", flush=True)
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    while os.getppid() == parent:
+        time.sleep(0.2)
+
+
+def try_out(version):
+    """Stops with an error unless this file is that version and everything it needs is on this computer."""
+    import hid  # noqa: F401
+    import pystray  # noqa: F401
+    self_test()
+    App().image()
+    if version != VERSION:
+        sys.exit(f"this is version {VERSION}, not {version}")
+
+
+class Updater:
+    def __init__(self, app):
+        self.app, self.ready, self.text, self.now = app, None, "", False
+        self.wake, self.by_hand = threading.Event(), False
+        self.off, self.fails_file, self.new = os.path.join(DATA_DIR, "update-off"), os.path.join(DATA_DIR, "update-failed.txt"), os.path.join(os.path.dirname(ME), "batterytray-new.py")
+
+    def auto(self):
+        return not os.path.exists(self.off)
+
+    def toggle_auto(self):
+        if self.auto():
+            os.makedirs(DATA_DIR, exist_ok=True)
+            open(self.off, "w").close()
+        else:
+            os.remove(self.off)
+            self.wake.set()
+
+    def ask(self, now=False):
+        self.by_hand, self.now = True, now
+        self.wake.set()
+
+    def fails(self, version):
+        try:
+            v, n = open(self.fails_file).read().split()
+            return int(n) if v == version else 0
+        except (OSError, ValueError):
+            return 0
+
+    def failed(self, version):
+        n = self.fails(version) + 1
+        with open(self.fails_file, "w") as f:
+            f.write(f"{version} {n}")
+        self.ready = None
+        return f"Version {version} could not be installed; {VERSION} keeps working. To get it, download it and run the installer."
+
+    def check(self, by_hand):
+        """Looks for a newer version, downloads it and tries it out. Returns (text for the menu, seconds until the next check)."""
+        try:
+            found = read_release(json.loads(fetch(API, 4 << 20)), VERSION)
+            if not found:
+                return "This is the newest version", UPDATE_EVERY
+            version, url, size, sha256 = found
+            if self.ready == found or not by_hand and self.fails(version) >= UPDATE_TRIES:
+                return "", UPDATE_EVERY
+            if not os.access(os.path.dirname(ME), os.W_OK):
+                return f"Version {version} is out, but this folder is read-only: run the installer again", UPDATE_EVERY
+            data = fetch(url, size) if url else b""
+        except Exception:  # no connection, or no answer about a release
+            return "GitHub could not be reached, try again later", UPDATE_RETRY
+        if not url or not is_genuine(data, size, sha256):  # never written to disk
+            return self.failed(version), UPDATE_EVERY
+        with open(self.new, "wb") as f:
+            f.write(data)
+        try:
+            works = subprocess.run([sys.executable, self.new, "--try-out", version], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            works = False
+        if not works:
+            os.remove(self.new)
+            return self.failed(version), UPDATE_EVERY
+        self.ready = found
+        return "", UPDATE_EVERY
+
+    def install(self):
+        version, _, size, sha256 = self.ready
+        try:
+            with open(self.new, "rb") as f:
+                good = is_genuine(f.read(), size, sha256)  # again: it may have waited for hours
+        except OSError:
+            good = False
+        if good and swap(ME, self.new, start_new):
+            if os.path.exists(self.fails_file):
+                os.remove(self.fails_file)
+            self.app.icon.stop()
+            time.sleep(5)
+            os._exit(0)  # should the menu bar not close from this thread; everything is saved already
+        self.text = self.failed(version)
+
+    def show(self, text, notify):
+        self.text = text
+        self.app.icon.update_menu()
+        if notify and text:
+            try:
+                self.app.icon.notify(text, "BatteryTray")
+            except Exception:  # not every desktop has notifications; the menu says it too
+                pass
+
+    def loop(self):
+        for f in (ME + ".old", self.new):  # left by the last update
+            if os.path.exists(f):
+                os.remove(f)
+        due = time.monotonic() + UPDATE_FIRST
+        while True:
+            # an open window waits to be closed first, unless asked for by hand
+            if self.ready and (self.now or self.auto() and not run("pgrep", "-f", re.escape(ME) + " --window")):
+                self.install()  # returns only when it failed
+                self.show(self.text, self.now)
+                self.now = False
+            self.wake.wait(max(0, min(due - time.monotonic(), 30 if self.ready else UPDATE_EVERY)))
+            woken, by_hand, self.by_hand = self.wake.is_set(), self.by_hand, False
+            self.wake.clear()
+            if self.now and self.ready or not woken and time.monotonic() < due:
+                continue
+            due = time.monotonic() + UPDATE_EVERY
+            if by_hand or self.auto():
+                self.show("Checking for updates…", False)
+                text, seconds = self.check(by_hand)
+                due = time.monotonic() + seconds
+                if by_hand and self.ready:
+                    text = f"Version {self.ready[0]} is ready to install"
+                self.show(text if by_hand else "", by_hand)
+
+    def menu_items(self):
+        import pystray
+        items = [pystray.MenuItem(self.text, None, enabled=False)] if self.text else []
+        if version_of(VERSION):
+            if self.ready:
+                items.append(pystray.MenuItem(f"Update to v{self.ready[0]} now", lambda: self.ask(now=True)))
+            items.append(pystray.MenuItem("Check for updates", lambda: self.ask()))
+            items.append(pystray.MenuItem("Update by itself", lambda: self.toggle_auto(), checked=lambda _: self.auto()))
+        return items + [pystray.MenuItem(f"Version {VERSION}", None, enabled=False), pystray.Menu.SEPARATOR]
+
+
 class App:
     def __init__(self):
         self.devices = {}
+        self.updater = Updater(self)
         self.note = ""
         self.last_poll = time.time()
         self.icon = None
@@ -617,6 +845,7 @@ class App:
             items += [pystray.MenuItem(self.note, None, enabled=False), pystray.Menu.SEPARATOR]
         items.insert(0, pystray.MenuItem("Open BatteryTray", lambda: open_window(), default=True))
         items.insert(1, pystray.Menu.SEPARATOR)
+        items += self.updater.menu_items()
         items.append(pystray.MenuItem("Quick guide", lambda: open_window("--guide")))
         items.append(pystray.MenuItem("Refresh", lambda: threading.Thread(target=self.refresh, daemon=True).start()))
         items.append(pystray.MenuItem("Quit", lambda icon: icon.stop()))
@@ -631,6 +860,8 @@ class App:
 
     def loop(self, icon):
         icon.visible = True
+        if version_of(VERSION):
+            threading.Thread(target=self.updater.loop, daemon=True).start()
         while True:
             try:
                 self.refresh()
@@ -660,7 +891,7 @@ GUIDE_TEXT = [
      + ("For the 2.4 GHz receiver, allow Input Monitoring for Python in System Settings, Privacy & Security, then choose Refresh in the menu." if MAC else
         "For the 2.4 GHz receiver, unplug it and plug it in again once after installing.")),
     ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
-    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray running, and it starts by itself when you sign in. Nothing is sent to the internet."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray running, and it starts by itself when you sign in. New versions install themselves from GitHub; untick \"Update by itself\" in the menu to turn that off. Nothing about you or your devices is sent."),
 ]
 
 
@@ -1073,12 +1304,42 @@ def self_test():
     m = parse_ioreg(ioreg)
     assert [(x["key"], x["name"], x["kind"], x["pct"]) for x in m] == [("dev-aabbccddeeff", "Magic Keyboard", "keyboard", 64)], m
     assert ("Bluetooth address", "aa-bb-cc-dd-ee-ff") in m[0]["specs"], m[0]["specs"]
+    # updates
+    assert version_of("v1.10.0") > version_of("1.9.0")
+    assert not any(map(version_of, ("", "1.2", "1.2.3.4", "1.2.3-beta", "dev", "1.2.3\n")))
+    abc = hashlib.sha256(b"abc").hexdigest()
+    asset = {"name": "batterytray.py", "size": 3, "digest": "sha256:" + abc, "browser_download_url": DOWNLOADS + "v1.10.0/batterytray.py"}
+    release = {"tag_name": "v1.10.0", "draft": False, "prerelease": False, "assets": [{"name": "BatteryTray-mac-linux.zip"}, asset]}
+    assert read_release(release, "1.9.0") == ("1.10.0", asset["browser_download_url"], 3, abc)
+    for other in ({"tag_name": "v1.9.0"}, {"tag_name": "v1.8.9"}, {"tag_name": "nightly"}, {"draft": True}, {"prerelease": True}):
+        assert read_release({**release, **other}, "1.9.0") is None, other
+    for wrong in ({"digest": None}, {"digest": "md5:1"}, {"size": 0}, {"browser_download_url": "https://example.com/batterytray.py"}, {"name": "x.py"}):
+        assert read_release({**release, "assets": [{**asset, **wrong}]}, "1.9.0")[:2] == ("1.10.0", None), wrong
+    assert is_genuine(b"abc", 3, abc) and not is_genuine(b"abd", 3, abc) and not is_genuine(b"abc", 4, abc)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        file, new = os.path.join(d, "a.py"), os.path.join(d, "a-new.py")
+
+        def put(path, text):
+            with open(path, "w") as f:
+                f.write(text)
+
+        def text(path):
+            with open(path) as f:
+                return f.read()
+        for works, after in ((False, "old"), (True, "new")):
+            put(file, "old"), put(new, "new")
+            assert swap(file, new, lambda _: works) == works and text(file) == after and not os.path.exists(new)
+        put(file, "old")
+        assert not swap(file, new, lambda _: True) and text(file) == "old"  # the new file has vanished
     print("self-test ok")
 
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
         self_test()
+    elif "--try-out" in sys.argv:  # started by check()
+        try_out(sys.argv[-1])
     elif "--window" in sys.argv:
         Window().run()
     elif "--once" in sys.argv:
@@ -1086,4 +1347,6 @@ if __name__ == "__main__":
         for s in query_system():
             print(f"{s['name']} ({KIND_NAMES[s['kind']]}): {s['pct']}%{' charging' if s['charging'] else ''} via {s['via']}")
     else:
+        if "--updated" in sys.argv:
+            take_over()
         App().run()

@@ -59,6 +59,8 @@ impl Strip {
         self.render();
     }
 
+    pub fn in_use(&self) -> bool { self.pressed.borrow().is_some() }
+
     pub fn remove(&self) {
         unsafe { let _ = DestroyWindow(self.hwnd.replace(HWND::default())); }
         self.size.set((0, 0));

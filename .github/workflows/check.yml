@@ -1,6 +1,6 @@
 # Builds and tests BatteryTray on every system it supports.
 name: check
-on: [push, pull_request, workflow_dispatch]
+on: { push: { branches: ["**"] }, pull_request: , workflow_dispatch: , workflow_call: }
 permissions:
   contents: read
 jobs:
@@ -14,6 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: cargo test --release --locked
+      - name: An old version really updates to a new one, and goes back when that fails
+        run: python tests/update_test.py
+        working-directory: .
       - run: cargo build --release --locked
       - name: Starts, reads devices without error, stays running and opens one window
         run: |
@@ -43,6 +46,9 @@ jobs:
           pgrep -fl batterytray.py
           app="$HOME/Library/Application Support/BatteryTray"
           "$app/venv/bin/python" mac-linux/window_check.py --save
+      - name: An old version really updates to a new one, and goes back when that fails
+        run: |
+          "$HOME/Library/Application Support/BatteryTray/venv/bin/python" -B tests/update_test.py
       - run: bash mac-linux/install-macos.sh --uninstall
       - uses: actions/upload-artifact@v5
         if: always()
@@ -72,6 +78,7 @@ jobs:
           sleep 8
           pgrep -fa batterytray.py
           "$HOME/.local/share/batterytray/venv/bin/python" mac-linux/window_check.py --save
+          "$HOME/.local/share/batterytray/venv/bin/python" -B tests/update_test.py
           bash mac-linux/install-linux.sh --uninstall
           X
           xvfb-run -a -s "-screen 0 1280x1024x24" dbus-run-session bash /tmp/run.sh

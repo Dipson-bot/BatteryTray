@@ -44,6 +44,11 @@ macOS
   (~/Library/LaunchAgents/com.batterytray.plist).
   Uninstall: bash install-macos.sh --uninstall
 
+Updates
+  BatteryTray looks for a new version on GitHub every 2 hours and installs it when its
+  window is closed. In the menu: "Check for updates", "Update by itself" (untick to turn
+  it off) and the version. It sends nothing about you or your devices.
+
 Check / troubleshoot
   .../venv/bin/python batterytray.py --window the window
   .../venv/bin/python batterytray.py --once   one reading of every device

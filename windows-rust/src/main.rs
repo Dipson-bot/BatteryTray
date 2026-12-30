@@ -14,6 +14,7 @@ mod settings;
 mod shortcuts;
 mod strip;
 mod tray;
+mod update;
 mod win;
 
 use devices::*;
@@ -27,6 +28,10 @@ const DISCONNECTING: &str = "disconnecting…";
 const BLUETOOTH: &str = "bluetooth"; // its switch in the notes
 const READINGS: u32 = WM_APP + 1; // from the reading thread, with a boxed Msg
 const OPEN: u32 = WM_APP + 2; // from a second start: show the window
+const UPDATE: u32 = WM_APP + 4; // from the updating thread, with a boxed News
+// a build for the update test runs next to the real one
+const SINGLE: PCWSTR = if cfg!(feature = "test-server") { w!("BatteryTray.Test") } else { w!("BatteryTray.Strip") };
+const HOST: PCWSTR = if cfg!(feature = "test-server") { w!("BatteryTray.TestHost") } else { w!("BatteryTray.Host") };
 
 /// Reading can take seconds, so it has its own thread: it gets Cmds and posts Msgs back. Done: reads again, then clears a note.
 enum Cmd { Refresh, Done(String, &'static str), Specs(Vec<(String, String)>) } // device keys and Bluetooth addresses
@@ -47,7 +52,12 @@ pub struct App {
     card: card::Card,
     dash: dashboard::Dashboard,
     tray: tray::Tray,
+    update: RefCell<Update>,
 }
+
+/// Where the updating thread (update.rs) is. `now`: asked for by hand, so an open window is no reason to wait.
+#[derive(Default)]
+struct Update { tx: Option<Sender<update::Ask>>, checking: bool, ready: Option<String>, now: bool, installing: bool, swapped: bool }
 
 thread_local! { static APP: Cell<Option<&'static App>> = const { Cell::new(None) } }
 /// The one app, on the one UI thread; set before any window that needs it exists.
@@ -60,22 +70,27 @@ fn main() {
     gfx::start();
     if let [cmd, dir] = &args[..] { if cmd == "--snapshot" { return snapshot(dir.as_ref()) } if cmd == "--bluetooth" { std::process::exit(!set_bluetooth(dir == "on").unwrap_or(false) as i32) } }
     if let [cmd, to, id] = &args[..] { if cmd == "--switch" { std::process::exit(!switch(id, to == "on") as i32) } } // started by run_switch()
+    if let [cmd, version] = &args[..] { if cmd == "--self-test" { std::process::exit(!self_test(version) as i32) } } // started by update.rs
     std::panic::set_hook(Box::new(|e| {
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(std::env::temp_dir().join("BatteryTray-errors.log")) { let _ = writeln!(f, "{}: {e}", history::date(history::now(), true)); }
     }));
+    if args.iter().any(|a| a == "--updated") {
+        let _ = std::thread::spawn(levels).join(); // reading works in this version too
+        update::take_over(&args);
+    }
     unsafe {
-        let _single = CreateMutexW(None, true, w!("BatteryTray.Strip"));
+        let _single = CreateMutexW(None, true, SINGLE);
         if GetLastError() == ERROR_ALREADY_EXISTS { // running already: ask that one to show its window
-            if let Ok(h) = FindWindowW(w!("BatteryTray.Host"), None) {
+            if let Ok(h) = FindWindowW(HOST, None) {
                 let _ = AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
                 let _ = PostMessageW(Some(h), OPEN, WPARAM(0), LPARAM(0));
             }
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        shortcuts::ensure();
+        if !cfg!(feature = "test-server") { shortcuts::ensure() }
         let first_run = !settings::dir().join("settings.txt").exists();
-        let Some(host) = win::create(w!("BatteryTray.Host"), host_proc, WS_POPUP, WS_EX_TOOLWINDOW, None) else { return };
+        let Some(host) = win::create(HOST, host_proc, WS_POPUP, WS_EX_TOOLWINDOW, None) else { return };
         start(host, settings::Settings::load());
         SetTimer(Some(host), 1, 1000, None); // follows the taskbar and explorer restarts
         SetTimer(Some(host), 2, 50, None); // hover and dragging
@@ -87,19 +102,29 @@ fn main() {
 
 fn start(host: HWND, settings: settings::Settings) {
     let (tx, rx) = channel();
+    let mut updating = Update::default();
+    update::AUTO.store(settings.update, Relaxed);
     if !host.is_invalid() {
         let target = host.0 as usize;
         std::thread::spawn(move || reader(rx, |m| unsafe {
             let _ = PostMessageW(Some(HWND(target as _)), READINGS, WPARAM(0), LPARAM(Box::into_raw(Box::new(m)) as isize));
         }));
+        let (ask, asks) = channel();
+        updating.tx = Some(ask);
+        std::thread::spawn(move || update::run(asks, |n| unsafe {
+            let _ = PostMessageW(Some(HWND(target as _)), UPDATE, WPARAM(0), LPARAM(Box::into_raw(Box::new(n)) as isize));
+        }));
     }
     APP.set(Some(Box::leak(Box::new(App {
         host, tx, settings: settings.into(), devices: Default::default(), quiet: Default::default(), saved: Default::default(), notes: Default::default(), bluetooth_on: true.into(), last_poll: history::now().into(), menu_open: Default::default(),
-        strip: Default::default(), card: Default::default(), dash: Default::default(), tray: Default::default(),
+        strip: Default::default(), card: Default::default(), dash: Default::default(), tray: Default::default(), update: updating.into(),
     }))));
 }
 
-fn levels() -> Msg { let d = dongle(); let (b, q) = bluetooth(); Msg::Levels(d, b, q, saved(), bluetooth_on()) }
+fn levels() -> Msg {
+    if cfg!(feature = "test-server") { return Msg::Levels(None, vec![], vec![], vec![], true) }
+    let d = dongle(); let (b, q) = bluetooth(); Msg::Levels(d, b, q, saved(), bluetooth_on())
+}
 
 /// Device details: read-only, from the receiver or Windows' cache.
 fn specs(key: String, mut addr: String) -> Msg {
@@ -348,8 +373,36 @@ impl App {
         self.dash.redraw();
     }
 
+    fn ask_update(&self, a: update::Ask) { if let Some(tx) = &self.update.borrow().tx { let _ = tx.send(a); } }
+
+    fn update_news(&self, n: update::News) {
+        let mut u = self.update.borrow_mut();
+        match n {
+            update::News::Checking(on) => u.checking = on,
+            update::News::Ready { version, now } => (u.ready, u.now) = (Some(version), now),
+            update::News::Swapped { by_hand } => (u.swapped, u.now) = (true, by_hand),
+            update::News::Failed => (u.ready, u.now, u.installing) = (None, false, false),
+        }
+        drop(u);
+        self.update_tick();
+    }
+
+    /// Installs an update, or closes for the new version, at a moment when nothing is open or going on.
+    fn update_tick(&self) {
+        let mut u = self.update.borrow_mut();
+        if u.ready.is_none() || (u.installing && !u.swapped) { return }
+        let working = self.notes.borrow().values().any(|n| matches!(*n, CONNECTING | DISCONNECTING));
+        let open = self.menu_open.get() || self.card.visible.get() || self.strip.in_use() || !self.dash.hwnd.get().is_invalid();
+        if working || !(u.now || !open && (u.swapped || update::AUTO.load(Relaxed))) { return }
+        if u.swapped { drop(u); unsafe { let _ = DestroyWindow(self.host); } return }
+        u.installing = true;
+        let by_hand = u.now;
+        drop(u);
+        self.ask_update(update::Ask::Install { by_hand });
+    }
+
     fn menu(&self) {
-        enum Do { Open(Option<String>), Tray(String, bool), Disconnect(String), Connect(String), AllInTray, CardStays, Startup, Refresh, Exit }
+        enum Do { Open(Option<String>), Tray(String, bool), Disconnect(String), Connect(String), AllInTray, CardStays, Startup, Refresh, Update, CheckUpdate, AutoUpdate, Exit }
         let mut acts: Vec<Do> = vec![];
         self.card.hide();
         unsafe {
@@ -389,6 +442,15 @@ impl App {
             if any { add(m, "Tip: drag a device along the strip to reorder it, or onto the ^ to hide it", MF_STRING, None) }
             add(m, "Quick guide", MF_STRING, Some(Do::Open(Some(dashboard::GUIDE.into()))));
             add(m, "Refresh", MF_STRING, Some(Do::Refresh));
+            let u = self.update.borrow();
+            if let Ok(sub) = CreatePopupMenu() {
+                add(sub, if u.checking { "Checking…" } else { "Check for updates" }, MF_STRING, (!u.checking && !u.installing).then_some(Do::CheckUpdate));
+                add(sub, "Update by itself", check(self.settings.borrow().update), Some(Do::AutoUpdate));
+                add(sub, &format!("Version {}", update::VERSION), MF_STRING, None);
+                let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Updates"));
+            }
+            if let (Some(v), false) = (&u.ready, u.installing) { add(m, &format!("Update to v{v} now"), MF_STRING, Some(Do::Update)) }
+            drop(u);
             add(m, "Exit", MF_STRING, Some(Do::Exit));
             let _ = SetForegroundWindow(self.host); // so the menu closes when clicking elsewhere
             self.menu_open.set(true);
@@ -406,6 +468,15 @@ impl App {
                 Do::AllInTray => self.all_to_tray(!self.all_in_tray()),
                 Do::Startup => { shortcuts::set_startup(!shortcuts::starts_with_windows()); self.dash.redraw() }
                 Do::Refresh => { let _ = self.tx.send(Cmd::Refresh); }
+                Do::CheckUpdate => self.ask_update(update::Ask::Check),
+                Do::Update => { self.update.borrow_mut().now = true; self.update_tick() }
+                Do::AutoUpdate => {
+                    let mut s = self.settings.borrow_mut();
+                    s.update = !s.update;
+                    s.save();
+                    update::AUTO.store(s.update, Relaxed);
+                    if s.update { self.ask_update(update::Ask::Soon) }
+                }
                 Do::Exit => { let _ = DestroyWindow(self.host); }
             }
         }
@@ -421,7 +492,8 @@ extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             a.show();
         }
         OPEN => a.open_window(None),
-        WM_TIMER if w.0 == 1 => a.strip.place(),
+        UPDATE => a.update_news(*unsafe { Box::from_raw(l.0 as *mut update::News) }),
+        WM_TIMER if w.0 == 1 => { a.strip.place(); a.update_tick() }
         WM_TIMER => { a.card.check(); a.strip.check_mouse() }
         tray::CALLBACK => a.tray.message(l),
         WM_SETTINGCHANGE => a.show(), // light/dark switch
@@ -434,6 +506,16 @@ extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     }
     LRESULT(0)
+}
+
+/// --self-test <version>: this program is that version, starts on this computer and can draw its window.
+fn self_test(version: &str) -> bool {
+    start(HWND::default(), settings::Settings::load());
+    let a = app();
+    *a.dash.selected.borrow_mut() = dashboard::GUIDE.into();
+    let b = gfx::Bitmap::new(dashboard::W as i32, dashboard::H as i32);
+    a.dash.draw(&b.graphics(), 1.0, (b.w as f32, b.h as f32), false, &dashboard::View { devs: &[], quiet: &[], saved: &[], notes: &a.notes.borrow(), bluetooth_on: true, settings: &a.settings.borrow() });
+    version == update::VERSION && a.dash.content.get() > 0.0
 }
 
 /// --snapshot <folder>: reads the devices once (nothing recorded) and saves the strip, each card, the window and the guide as
