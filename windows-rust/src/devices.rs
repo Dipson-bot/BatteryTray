@@ -4,7 +4,7 @@ use crate::{from_wide, history::*};
 use std::{ffi::c_void, mem::size_of};
 use windows::{core::*, Win32::{
     Devices::{Bluetooth::*, DeviceAndDriverInstallation::*, HumanInterfaceDevice::*, Properties::*},
-    Foundation::*, Storage::FileSystem::*, System::{IO::*, Threading::*},
+    Foundation::*, Media::{Audio::*, KernelStreaming::*}, Storage::FileSystem::*, System::{Com::*, IO::*, Threading::*},
 }};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +49,7 @@ pub struct Device {
     pub pct: i32,
     pub charging: bool,
     pub asleep: bool,
+    pub can_disconnect: bool, // its link can be dropped, see disconnect()
     pub hist: History,
     pub address: String, // Bluetooth address (12 hex digits); "" for the receiver's mouse on 2.4 GHz
     pub specs: Specs,
@@ -58,6 +59,10 @@ pub struct Device {
 
 impl Device {
     pub fn state(&self) -> &'static str { if self.charging { "Charging" } else if self.asleep { "Asleep" } else { "In use" } }
+    /// Bluetooth LE input devices and the HS6219 receiver have no such command: they can only be switched off in Windows, as administrator.
+    /// Not on a Logitech receiver: that would take its other devices along.
+    pub fn can_switch(&self) -> bool { !self.can_disconnect && (self.key == "mouse" || self.via == "Bluetooth" && matches!(self.kind, Kind::Keyboard | Kind::Mouse | Kind::Gamepad | Kind::Pen)) }
+    pub fn node(&self) -> Option<String> { if self.via == "Bluetooth" { le_node(&self.address) } else { receiver_node() } }
     /// "Keyboard · Bluetooth · In use", without the type when the name already says it.
     pub fn subtitle(&self) -> String {
         let kind = if self.name.eq_ignore_ascii_case(self.kind.name()) { String::new() } else { format!("{} · ", self.kind.name()) };
@@ -76,7 +81,7 @@ pub fn clean_name(name: &str) -> String {
 
 // ---- Bluetooth ----
 
-pub struct Bt { pub address: String, pub name: String, pub pct: i32, pub hands_free: bool, pub via: &'static str, pub charging: bool, pub kind: Option<Kind> }
+pub struct Bt { pub address: String, pub name: String, pub pct: i32, pub hands_free: bool, pub via: &'static str, pub charging: bool, pub kind: Option<Kind>, pub can_disconnect: bool }
 pub struct Quiet { pub address: String, pub name: String } // connected, but gives Windows no battery level
 
 const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5), pid: 2 }; // the % Windows shows in Settings
@@ -121,11 +126,156 @@ fn address(id: &str) -> Option<String> {
     }).map(|i| id[i..i + 12].to_ascii_lowercase())
 }
 
+/// Whether two Bluetooth addresses are one device: keyboards and mice with several channels change one of the last two
+/// bytes each time they are paired.
+pub fn same_device(a: &str, b: &str) -> bool {
+    a.len() == 12 && b.len() == 12 && a.is_ascii() && b.is_ascii() && a[..8] == b[..8] && (a[8..10] == b[8..10] || a[10..] == b[10..])
+}
+
 /// What the Bluetooth stack knows about a paired classic device.
 fn classic(addr: &str) -> Option<BLUETOOTH_DEVICE_INFO> {
     let mut i = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
     i.Address.Anonymous.ullLong = u64::from_str_radix(addr, 16).ok()?;
     unsafe { (BluetoothGetDeviceInfo(None, &mut i) == 0).then_some(i) }
+}
+
+/// Whether Windows can drop this device's link: only classic Bluetooth, it has no way to do it for Bluetooth LE.
+pub fn can_disconnect(addr: &str) -> bool {
+    let id = format!("BTHENUM\\DEV_{}\\", addr.to_uppercase());
+    classic(addr).is_some_and(|i| i.fConnected.as_bool()) && device_ids(w!("BTHENUM")).iter().any(|d| d.to_uppercase().starts_with(&id))
+}
+
+fn radio() -> Result<Handle> {
+    unsafe {
+        let mut radio = HANDLE::default();
+        let find = BluetoothFindFirstRadio(&BLUETOOTH_FIND_RADIO_PARAMS { dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 }, &mut radio)?;
+        let _ = BluetoothFindRadioClose(find);
+        Ok(Handle(radio))
+    }
+}
+/// Whether Bluetooth is on: Windows lists no radio while it is off.
+pub fn bluetooth_on() -> bool { radio().is_ok() }
+
+/// The Bluetooth switch of Windows' own quick settings. Run in a second copy (see main), so its libraries do not stay in memory.
+pub fn set_bluetooth(on: bool) -> Result<bool> {
+    use windows::Devices::Radios::*;
+    if Radio::RequestAccessAsync()?.join()? != RadioAccessStatus::Allowed { return Ok(false) }
+    let mut done = false;
+    for r in Radio::GetRadiosAsync()?.join()? {
+        if r.Kind()? == RadioKind::Bluetooth { done = r.SetStateAsync(if on { RadioState::On } else { RadioState::Off })?.join()? == RadioAccessStatus::Allowed }
+    }
+    Ok(done)
+}
+
+fn drop_link(addr: &str) -> Result<()> {
+    const IOCTL_BTH_DISCONNECT_DEVICE: u32 = 0x41000C; // bthioctl.h, not in the windows crate
+    let target = u64::from_str_radix(addr, 16).map_err(|_| Error::from(E_INVALIDARG))?;
+    unsafe { DeviceIoControl(radio()?.0, IOCTL_BTH_DISCONNECT_DEVICE, Some(&target as *const u64 as _), size_of::<u64>() as u32, None, 0, Some(&mut 0), None) }
+}
+
+fn linked(addr: &str) -> bool { classic(addr).is_some_and(|i| i.fConnected.as_bool()) }
+/// Checks every quarter of a second whether something has happened.
+pub fn wait(seconds: u64, done: impl Fn() -> bool) -> bool {
+    (0..seconds * 4).any(|_| { std::thread::sleep(std::time::Duration::from_millis(250)); done() })
+}
+
+/// Drops the link of a classic device, which stays paired, and makes sure that it is gone.
+pub fn disconnect(addr: &str) -> bool {
+    (0..3).any(|_| { let _ = drop_link(addr); wait(3, || !linked(addr)) })
+}
+
+/// Whether sound works through this headset or speaker; when it does not, `ask` asks it to connect, as Windows' own Connect button does.
+fn audio(addr: &str, ask: bool) -> Result<bool> {
+    const SET: GUID = GUID::from_u128(0x7FA06C40_B8F6_4C7E_8556_E8C33A12E54D); // KSPROPSETID_BtAudio, property 0: one-shot reconnect
+    unsafe {
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let list = all.EnumAudioEndpoints(eAll, DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_UNPLUGGED.0))?;
+        let mut works = false;
+        for i in 0..list.GetCount()? {
+            let mut one = || -> Result<()> {
+                let end = list.Item(i)?;
+                let path = end.Activate::<IDeviceTopology>(CLSCTX_ALL, None)?.GetConnector(0)?.GetDeviceIdConnectedTo()?;
+                let filter = path.to_string().is_ok_and(|p| p.to_ascii_lowercase().contains(addr)).then(|| all.GetDevice(PCWSTR(path.0)));
+                CoTaskMemFree(Some(path.0 as _));
+                let Some(filter) = filter else { return Ok(()) };
+                if end.GetState()? == DEVICE_STATE_ACTIVE { works = true }
+                else if ask {
+                    let mut p = KSIDENTIFIER::default();
+                    p.Anonymous.Anonymous = KSIDENTIFIER_0_0 { Set: SET, Id: 0, Flags: 1 }; // KSPROPERTY_TYPE_GET
+                    filter?.Activate::<IKsControl>(CLSCTX_ALL, None)?.KsProperty(&p, size_of::<KSIDENTIFIER>() as u32, std::ptr::null_mut(), 0, &mut 0)?;
+                }
+                Ok(())
+            };
+            let _ = one(); // other audio devices may have no such path
+        }
+        Ok(works)
+    }
+}
+
+/// Connects a paired headset or speaker and waits until sound works, not only the link.
+pub fn connect(addr: &str) -> bool {
+    // earbuds can miss the first request (seen on real ones), so ask up to three times, 7 s apart
+    (0..3).any(|_| { let _ = audio(addr, true); wait(7, || audio(addr, false).unwrap_or(false)) }) || linked(addr)
+}
+
+// ---- devices switched off in Windows ----
+
+const RECEIVER: &str = "USB\\VID_32C2&PID_0027\\";
+const LE_INPUT: &str = "BTHLEDEVICE\\{00001812-"; // the HID service
+/// The input part of a Bluetooth LE keyboard, mouse or controller: without it Windows also lets go of the link.
+fn le_node(addr: &str) -> Option<String> { let tail = format!("_{}\\", addr.to_uppercase()); device_ids(w!("BTHLEDEVICE")).into_iter().find(|d| { let d = d.to_uppercase(); d.starts_with(LE_INPUT) && d.contains(&tail) }) }
+fn receiver_node() -> Option<String> { device_ids(w!("USB")).into_iter().find(|d| d.to_uppercase().starts_with(RECEIVER)) }
+
+/// Taken away by switch(), or disabled by hand.
+fn is_off(id: &str) -> bool {
+    let (mut node, mut status, mut problem) = (0, CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
+    unsafe {
+        CM_Locate_DevNodeW(&mut node, &HSTRING::from(id), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) == CR_SUCCESS && matches!(problem, CM_PROB_WILL_BE_REMOVED | CM_PROB_DISABLED)
+    }
+}
+
+/// Runs as administrator (see main): switches one of our kinds of devices off or on. Not kept over a restart of Windows.
+/// Windows refuses to disable keyboards and mice, so they are removed as for unplugging, and set up again. Checked on real ones.
+pub fn switch(id: &str, on: bool) -> bool {
+    let up = id.to_uppercase();
+    if !up.starts_with(LE_INPUT) && !up.starts_with(RECEIVER) { return false }
+    let mut node = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut node, &HSTRING::from(id), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS { return false }
+    (0..3).any(|_| {
+        unsafe {
+            if on { CM_Enable_DevNode(node, 0); CM_Setup_DevNode(node, CM_SETUP_DEVNODE_READY); }
+            else { CM_Query_And_Remove_SubTreeW(node, None, None, CM_REMOVE_NO_RESTART); }
+        }
+        wait(2, || is_off(id) != on)
+    })
+}
+
+/// How a paired device that is not connected can be connected again.
+#[derive(Clone, PartialEq, Debug)]
+pub enum How { Audio, Switch(String), Itself }
+pub struct Saved { pub key: String, pub name: String, pub kind: Kind, pub how: How }
+
+/// Paired devices that are not connected now, from Windows' own list. Phones connect from their side, so they are left out.
+pub fn saved() -> Vec<Saved> {
+    let mut out: Vec<Saved> = vec![];
+    for (enumerator, is_classic) in [(w!("BTHLE"), false), (w!("BTHENUM"), true)] {
+        for id in device_ids(enumerator).into_iter().filter(|i| i.to_uppercase().contains("\\DEV_")) {
+            let Some(key) = address(&id) else { continue };
+            let (off, info) = (if is_classic { None } else { le_node(&key).filter(|n| is_off(n)) }, classic(&key));
+            if off.is_none() && (connected(&id) || info.is_some_and(|i| i.fConnected.as_bool())) { continue }
+            let (name, major) = (clean_name(&name(&id)), info.map_or(0, |i| i.ulClassofDevice >> 8 & 31));
+            let kind = Kind::guess(&name, major == 4);
+            if major == 2 || kind == Kind::Phone || name.is_empty() { continue }
+            // one entry per device: old pairings of it stay in Windows' list, the one that can be switched on matters
+            if let Some(i) = out.iter().position(|s| s.key == key || s.name == name && same_device(&s.key, &key)) {
+                if off.is_some() && out[i].how == How::Itself { out.remove(i); } else { continue }
+            }
+            out.push(Saved { key, name, kind, how: match off { Some(node) => How::Switch(node), _ if is_classic && major == 4 => How::Audio, _ => How::Itself } });
+        }
+    }
+    if let Some(id) = receiver_node().filter(|id| is_off(id)) { out.push(Saved { key: "mouse".into(), name: "Mouse".into(), kind: Kind::Mouse, how: How::Switch(id) }) }
+    out
 }
 
 /// Connected devices with a battery level (Bluetooth LE, classic hands-free audio, game controllers), and Bluetooth ones without.
@@ -137,11 +287,12 @@ pub fn bluetooth() -> (Vec<Bt>, Vec<Quiet>) {
             let is_device = up.starts_with("BTHLE\\DEV_") || up.starts_with("BTHENUM\\DEV_");
             if !is_device && !is_classic { continue }
             let Some(addr) = address(&id) else { continue };
+            if is_device && !is_classic && le_node(&addr).is_some_and(|n| is_off(&n)) { continue }
             match prop(&id, &BATTERY).and_then(|b| b.first().copied()).filter(|p| *p <= 100) {
                 // classic hands-free entries (earbuds, headsets) keep "connected" false even while connected: ask
                 // the Bluetooth stack for the device's real state instead
                 Some(pct) if connected(&id) || is_classic && classic(&addr).is_some_and(|i| i.fConnected.as_bool()) => {
-                    if !found.iter().any(|b| b.address == addr) { found.push(Bt { name: name(&id), address: addr, pct: pct as i32, hands_free: is_classic, via: "Bluetooth", charging: false, kind: None }) }
+                    if !found.iter().any(|b| b.address == addr) { found.push(Bt { name: name(&id), address: addr, pct: pct as i32, hands_free: is_classic, via: "Bluetooth", charging: false, kind: None, can_disconnect: false }) }
                 }
                 None if is_device && connected(&id) && !quiet.iter().any(|q| q.address == addr) => quiet.push(Quiet { name: name(&id), address: addr }),
                 _ => {}
@@ -151,6 +302,7 @@ pub fn bluetooth() -> (Vec<Bt>, Vec<Quiet>) {
     crate::pads::add(&mut found, &quiet);
     crate::logitech::devices().into_iter().for_each(|d| crate::pads::numbered(&mut found, d));
     quiet.retain(|q| !found.iter().any(|b| b.address == q.address));
+    for b in found.iter_mut().filter(|b| b.via == "Bluetooth") { b.can_disconnect = can_disconnect(&b.address) }
     (found, quiet)
 }
 
@@ -374,10 +526,22 @@ mod tests {
         assert_eq!(clean_name("Ultima atom 520 pro Hands-Free AG"), "Ultima atom 520 pro");
         assert_eq!(clean_name("联想thinkplus-GM6"), "联想thinkplus-GM6");
     }
+    /// cargo test on_this_pc -- --ignored --nocapture: disconnects nothing, the address belongs to no device.
+    #[test] #[ignore] fn disconnect_on_this_pc() {
+        for b in bluetooth().0 { println!("{} ({}): {}", b.name, b.via, b.can_disconnect) }
+        for s in saved() { println!("saved: {} {:?} {:?}", s.name, s.kind, s.how) }
+        println!("nodes: {:?} {:?}", receiver_node(), bluetooth().0.iter().map(|b| le_node(&b.address)).collect::<Vec<_>>());
+        assert!(!switch("PCI\\VEN_8086", false)); // only our kinds of devices
+        if let Ok(a) = std::env::var("CONNECT") { println!("connect {a}: {}", connect(&a)) }
+        println!("Bluetooth on: {}, no such device: {:?}, {:?}", bluetooth_on(), drop_link("020000000001"), audio("020000000001", true));
+        assert!(!can_disconnect("020000000001") && !can_disconnect("") && drop_link("").is_err());
+    }
     #[test] fn addresses() {
         assert_eq!(address(r"BTHLE\DEV_A1B2C3D4E5F6\7&1C5EE7A3&3&A1B2C3D4E5F6").as_deref(), Some("a1b2c3d4e5f6"));
         assert_eq!(address(r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}_HCIBYPASS_LOCALMFG&005D\7&5A99E3B&4&0A1B2C3D4E5F_C00000000").as_deref(), Some("0a1b2c3d4e5f"));
         assert_eq!(address(r"BTHENUM\{0000111E-0000-1000-8000-00805F9B34FB}\7&5A99E3B"), None);
         assert_eq!(pretty_address("a1b2c3d4e5f6"), "A1:B2:C3:D4:E5:F6");
+        assert!(same_device("a1b2c3d469f6", "a1b2c3d46cf6") && same_device("a1b2c3d469f6", "a1b2c3d469f7"));
+        assert!(!same_device("a1b2c3d469f6", "a1b2c3d46cf7") && !same_device("a1b2c3d469f6", "a1b2c3e469f6") && !same_device("", ""));
     }
 }

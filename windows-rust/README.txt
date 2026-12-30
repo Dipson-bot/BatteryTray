@@ -6,16 +6,19 @@ Bluetooth device that reports a battery (keyboards, mice, headphones, controller
 and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiver").
 
   Window       search "BatteryTray" in the Start menu, or click a device on the
-               taskbar: every device with time left, full charge, charges counted,
-               full cycles, 24 h / 3 day / 7 day history, battery life and device
+               taskbar: every device with time left, full charge,
+               24 h / 3 day / 7 day history, battery life and device
                details (firmware, IDs, manufacturer, polling rate...). The first
                time it shows the Quick guide.
   Hover        a device's card: level, time left, how long a full charge lasts,
-               12-hour history with a 12-hour forecast, last full charge
+               12-hour history with a 12-hour forecast, last full charge. It stays open
+               while you point at it; "Hover card stays open" turns that off
   Drag         a device left or right to reorder (remembered), or off the strip
                onto the ^ arrow to hide it in the tray
   Right-click  "Open BatteryTray"; per device: "Show on the taskbar" / "Hide in the
-               tray (^)"; "All devices in the tray (^)", "Start with Windows",
+               tray (^)" / "Disconnect"; "Connect ..." for paired devices that are
+               not connected (Bluetooth LE keyboards and mice are switched off and
+               on in Windows instead, which asks for permission); "All devices in the tray (^)", "Start with Windows",
                Quick guide, Refresh, Exit
 
   Hidden devices get their own tray icon behind the ^ arrow. Windows lets you drag

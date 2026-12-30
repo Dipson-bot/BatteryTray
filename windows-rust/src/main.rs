@@ -17,23 +17,29 @@ mod tray;
 mod win;
 
 use devices::*;
-use std::{cell::{Cell, RefCell}, io::Write, sync::{atomic::Ordering::Relaxed, mpsc::*}, time::{Duration, Instant}};
-use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Threading::CreateMutexW}, UI::WindowsAndMessaging::*}};
+use std::{cell::{Cell, RefCell}, io::Write, collections::HashMap, sync::{atomic::Ordering::Relaxed, mpsc::*}, time::{Duration, Instant}};
+use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Threading::*}, UI::{Shell::*, WindowsAndMessaging::*}}};
 
 const BT_MOUSE: &str = "BT Mouse"; // the same mouse over Bluetooth: one device with the 2.4 GHz one
 const POLL: Duration = Duration::from_secs(20); // quick enough to follow a 2.4 GHz / Bluetooth switch
+const CONNECTING: &str = "connecting…";
+const DISCONNECTING: &str = "disconnecting…";
+const BLUETOOTH: &str = "bluetooth"; // its switch in the notes
 const READINGS: u32 = WM_APP + 1; // from the reading thread, with a boxed Msg
 const OPEN: u32 = WM_APP + 2; // from a second start: show the window
 
-/// Reading can take seconds, so it has its own thread: it gets Cmds and posts Msgs back.
-enum Cmd { Refresh, Specs(Vec<(String, String)>) } // device keys and Bluetooth addresses
-enum Msg { Levels(Option<Reading>, Vec<Bt>, Vec<Quiet>), Specs(String, String, Specs, Option<Kind>) }
+/// Reading can take seconds, so it has its own thread: it gets Cmds and posts Msgs back. Done: reads again, then clears a note.
+enum Cmd { Refresh, Done(String, &'static str), Specs(Vec<(String, String)>) } // device keys and Bluetooth addresses
+enum Msg { Levels(Option<Reading>, Vec<Bt>, Vec<Quiet>, Vec<Saved>, bool), Done(String, &'static str), Specs(String, String, Specs, Option<Kind>) }
 
 pub struct App {
     host: HWND,
     tx: Sender<Cmd>,
     devices: RefCell<Vec<Device>>, // in the order they are shown
     quiet: RefCell<Vec<Quiet>>,
+    saved: RefCell<Vec<Saved>>,
+    notes: RefCell<HashMap<String, &'static str>>, // how connecting or disconnecting goes, by device key
+    bluetooth_on: Cell<bool>,
     settings: RefCell<settings::Settings>,
     last_poll: Cell<history::Ticks>,
     menu_open: Cell<bool>,
@@ -52,7 +58,8 @@ pub fn from_wide(b: &[u16]) -> String { String::from_utf16_lossy(&b[..b.iter().p
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     gfx::start();
-    if let [cmd, dir] = &args[..] { if cmd == "--snapshot" { return snapshot(dir.as_ref()) } }
+    if let [cmd, dir] = &args[..] { if cmd == "--snapshot" { return snapshot(dir.as_ref()) } if cmd == "--bluetooth" { std::process::exit(!set_bluetooth(dir == "on").unwrap_or(false) as i32) } }
+    if let [cmd, to, id] = &args[..] { if cmd == "--switch" { std::process::exit(!switch(id, to == "on") as i32) } } // started by run_switch()
     std::panic::set_hook(Box::new(|e| {
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(std::env::temp_dir().join("BatteryTray-errors.log")) { let _ = writeln!(f, "{}: {e}", history::date(history::now(), true)); }
     }));
@@ -87,12 +94,12 @@ fn start(host: HWND, settings: settings::Settings) {
         }));
     }
     APP.set(Some(Box::leak(Box::new(App {
-        host, tx, settings: settings.into(), devices: Default::default(), quiet: Default::default(), last_poll: history::now().into(), menu_open: Default::default(),
+        host, tx, settings: settings.into(), devices: Default::default(), quiet: Default::default(), saved: Default::default(), notes: Default::default(), bluetooth_on: true.into(), last_poll: history::now().into(), menu_open: Default::default(),
         strip: Default::default(), card: Default::default(), dash: Default::default(), tray: Default::default(),
     }))));
 }
 
-fn levels() -> Msg { let d = dongle(); let (b, q) = bluetooth(); Msg::Levels(d, b, q) }
+fn levels() -> Msg { let d = dongle(); let (b, q) = bluetooth(); Msg::Levels(d, b, q, saved(), bluetooth_on()) }
 
 /// Device details: read-only, from the receiver or Windows' cache.
 fn specs(key: String, mut addr: String) -> Msg {
@@ -107,11 +114,23 @@ fn specs(key: String, mut addr: String) -> Msg {
     Msg::Specs(key, addr, r, kind)
 }
 
+/// Switches a device off or on in Windows: needs administrator permission, so Windows asks, and a second copy does it.
+fn run_switch(id: &str, on: bool) -> bool {
+    let (exe, args) = (HSTRING::from(std::env::current_exe().unwrap_or_default().as_os_str()), HSTRING::from(format!("--switch {} \"{id}\"", if on { "on" } else { "off" })));
+    let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: PCWSTR(exe.as_ptr()), lpParameters: PCWSTR(args.as_ptr()), ..Default::default() };
+    unsafe {
+        if ShellExecuteExW(&mut i).is_err() || i.hProcess.is_invalid() { return false } // not allowed
+        let (p, mut code) = (Handle(i.hProcess), 1);
+        WaitForSingleObject(p.0, 20_000) == WAIT_OBJECT_0 && GetExitCodeProcess(p.0, &mut code).is_ok() && code == 0
+    }
+}
+
 fn reader(rx: Receiver<Cmd>, post: impl Fn(Msg)) {
     let mut next = Instant::now();
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(Cmd::Specs(list)) => { list.into_iter().for_each(|(k, a)| post(specs(k, a))); continue }
+            Ok(Cmd::Done(key, note)) => { post(levels()); post(Msg::Done(key, note)); next = Instant::now() + POLL; continue }
             Ok(Cmd::Refresh) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -123,13 +142,23 @@ fn reader(rx: Receiver<Cmd>, post: impl Fn(Msg)) {
 impl App {
     fn receive(&self, m: Msg, record: bool) {
         match m {
-            Msg::Levels(dongle, bt, quiet) => {
+            Msg::Done(key, note) => { self.notes.borrow_mut().insert(key, note); }
+            Msg::Levels(dongle, bt, quiet, saved, on) => {
+                self.bluetooth_on.set(on);
                 // seconds since the last poll count as use while a device is awake/connected (capped: sleep gaps are not use)
                 let now = history::now();
                 let since = ((now - self.last_poll.replace(now)) / history::SEC).clamp(0, 60) as i32;
                 self.apply(dongle, bt, record.then_some(since));
                 let devs = self.devices.borrow();
                 *self.quiet.borrow_mut() = quiet.into_iter().filter(|q| !devs.iter().any(|d| d.address == q.address)).collect();
+                // not the mouse's Bluetooth side while it is on 2.4 GHz, and no old pairing of a device that is connected
+                let quiet = self.quiet.borrow();
+                let here = devs.iter().map(|d| (&d.name, &d.address)).chain(quiet.iter().map(|q| (&q.name, &q.address)));
+                *self.saved.borrow_mut() = saved.into_iter().filter(|s| {
+                    (s.how != How::Itself || s.name != BT_MOUSE || !devs.iter().any(|d| d.key == "mouse")) && !here.clone().any(|(name, address)| *name == s.name && same_device(address, &s.key))
+                }).collect();
+                let saved = self.saved.borrow();
+                self.notes.borrow_mut().retain(|k, n| matches!(*n, CONNECTING | DISCONNECTING) || saved.iter().any(|s| s.key == *k)); // connected since
             }
             Msg::Specs(key, addr, specs, kind) => if let Some(d) = self.devices.borrow_mut().iter_mut().find(|d| d.key == key) {
                 (d.address, d.specs) = (addr, specs);
@@ -143,10 +172,12 @@ impl App {
     fn apply(&self, dongle: Option<Reading>, bt: Vec<Bt>, used: Option<i32>) {
         let mut devs = self.devices.borrow_mut();
         let mut seen: Vec<String> = vec![];
-        let mut set = |key: String, name: String, kind: Kind, via, pct, charging, address: Option<String>| {
+        let mut set = |key: String, name: String, kind: Kind, via, pct, charging, address: Option<String>, can_disconnect| {
+            let known = self.settings.borrow().known(&key).filter(|k| !seen.contains(k));
+            let key = known.unwrap_or(key);
             let i = self.device(&mut devs, &key, &name, kind);
             let d = &mut devs[i];
-            (d.name, d.via, d.pct, d.charging, d.asleep) = (name, via, pct, charging, false);
+            (d.name, d.via, d.pct, d.charging, d.asleep, d.can_disconnect) = (name, via, pct, charging, false, can_disconnect);
             if !d.kind_from_device { d.kind = kind }
             if let Some(a) = address { d.address = a } // the mouse keeps it for its details while on 2.4 GHz again
             if let Some(used) = used { d.hist.record(pct, charging, used) }
@@ -158,16 +189,16 @@ impl App {
             let name = clean_name(&b.name);
             let kind = b.kind.unwrap_or_else(|| Kind::guess(&name, b.hands_free));
             let id = if b.address.is_empty() { name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect() } else { b.address.clone() };
-            set(format!("bt-{id}"), name, kind, b.via, b.pct, b.charging, Some(b.address)); // shortcut: connected counts as in use
+            set(format!("bt-{id}"), name, kind, b.via, b.pct, b.charging, Some(b.address), b.can_disconnect); // shortcut: connected counts as in use
         }
         match (dongle, mouse.into_iter().next()) {
-            (Some(r), _) if r.online => set("mouse".into(), "Mouse".into(), Kind::Mouse, "2.4 GHz", r.pct, r.charging, None),
-            (_, Some(b)) => set("mouse".into(), "Mouse".into(), Kind::Mouse, "Bluetooth", b.pct, false, Some(b.address)),
+            (Some(r), _) if r.online => set("mouse".into(), "Mouse".into(), Kind::Mouse, "2.4 GHz", r.pct, r.charging, None, false),
+            (_, Some(b)) => set("mouse".into(), "Mouse".into(), Kind::Mouse, "Bluetooth", b.pct, false, Some(b.address), b.can_disconnect),
             (Some(r), None) if r.pct > 0 || devs.iter().any(|d| d.key == "mouse") => {
                 // receiver plugged in, mouse asleep: keep the last level (the receiver remembers it at start)
                 let i = self.device(&mut devs, "mouse", "Mouse", Kind::Mouse);
                 if devs[i].pct == 0 { (devs[i].pct, devs[i].via) = (r.pct, "2.4 GHz") }
-                devs[i].asleep = true;
+                (devs[i].asleep, devs[i].can_disconnect) = (true, false);
                 seen.push("mouse".into());
             }
             _ => {}
@@ -185,7 +216,7 @@ impl App {
     fn device(&self, devs: &mut Vec<Device>, key: &str, name: &str, kind: Kind) -> usize {
         devs.iter().position(|d| d.key == key).unwrap_or_else(|| {
             devs.push(Device {
-                key: key.into(), name: name.into(), kind, via: "", pct: 0, charging: false, asleep: false, hist: history::History::open(key),
+                key: key.into(), name: name.into(), kind, via: "", pct: 0, charging: false, asleep: false, can_disconnect: false, hist: history::History::open(key),
                 address: String::new(), specs: vec![], specs_at: 0, kind_from_device: false,
             });
             if !self.host.is_invalid() { self.settings.borrow_mut().seen(key) } // not for --snapshot
@@ -207,7 +238,7 @@ impl App {
         let devs = self.devices.borrow();
         let (hidden, strip): (Vec<&Device>, Vec<&Device>) = devs.iter().partition(|d| settings.in_tray(&d.key));
         self.strip.show(strip.iter().map(|d| d.key.clone()).collect());
-        if strip.is_empty() && hidden.is_empty() { self.card.hide() }
+        if !devs.iter().any(|d| d.key == *self.card.key.borrow()) { self.card.hide() } // its device is gone
         self.tray.show(&hidden);
         self.card.redraw();
         self.dash.redraw();
@@ -246,8 +277,79 @@ impl App {
         self.show();
     }
 
+    pub fn disconnect(&self, key: &str) {
+        self.card.hide();
+        let Some((name, address, mouse, drop_link, node)) = self.devices.borrow().iter().find(|d| d.key == key).map(|d| (d.name.clone(), d.address.clone(), d.kind == Kind::Mouse, d.can_disconnect, if d.can_disconnect { None } else { d.node() })) else { return };
+        if !self.busy(key, DISCONNECTING) { return }
+        if drop_link {
+            return self.work(key, move || {
+                if !disconnect(&address) { unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), None, None, SW_SHOWNORMAL); } } // to do it by hand
+                ""
+            })
+        }
+        let Some(node) = node else { self.notes.borrow_mut().remove(key); return };
+        // Windows' own question follows; only without a mouse is it hard to click Connect again
+        let text = format!("Disconnect {name}?\n\nWindows cannot simply disconnect this kind of device, so it is switched off on this PC. Windows will ask for permission.\n\nIt will not work here until you click Connect in BatteryTray or restart Windows. Make sure you have a touchpad or another mouse to use.");
+        if mouse && unsafe { MessageBoxW(Some(self.host), &HSTRING::from(text), w!("BatteryTray"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) } != IDOK {
+            self.notes.borrow_mut().remove(key);
+            return self.dash.redraw()
+        }
+        self.work(key, move || {
+            if !run_switch(&node, false) { unsafe { MessageBoxW(None, w!("The device was not disconnected. Click Disconnect again and choose Yes when Windows asks for permission."), w!("BatteryTray"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND); } }
+            ""
+        });
+    }
+
+    pub fn connect(&self, key: &str) {
+        let Some(how) = self.saved.borrow().iter().find(|s| s.key == key).map(|s| s.how.clone()) else { return };
+        if !self.busy(key, CONNECTING) { return }
+        let address = key.to_string();
+        self.work(key, move || match how {
+            How::Switch(id) => if run_switch(&id, true) { if id.starts_with("USB") { "" } else { "ready, press a key on it" } } else { "not allowed by Windows" },
+            _ => if connect(&address) { "" } else { "no answer, is it on?" },
+        });
+    }
+
+    /// Marks a device as busy; false when it is already.
+    fn busy(&self, key: &str, what: &'static str) -> bool {
+        let free = !matches!(self.notes.borrow().get(key), Some(&CONNECTING | &DISCONNECTING));
+        if free { self.notes.borrow_mut().insert(key.into(), what); }
+        self.dash.redraw();
+        free
+    }
+
+    /// Does something slow on its own thread, so nothing else waits for it, then reads the devices and shows the note it returns.
+    fn work(&self, key: &str, job: impl FnOnce() -> &'static str + Send + 'static) {
+        let (key, tx) = (key.to_string(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }; // for connect()
+            let note = job();
+            let _ = tx.send(Cmd::Done(key, note));
+        });
+    }
+
+    pub fn toggle_bluetooth(&self) {
+        let on = !self.bluetooth_on.get();
+        if !self.busy(BLUETOOTH, CONNECTING) { return }
+        self.bluetooth_on.set(on); // shown at once; the next reading corrects it
+        self.work(BLUETOOTH, move || {
+            let ok = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--bluetooth", if on { "on" } else { "off" }]).status()).is_ok_and(|s| s.success());
+            if !ok { unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:bluetooth"), None, None, SW_SHOWNORMAL); } } // to do it by hand
+            else { wait(5, || bluetooth_on() == on); }
+            ""
+        });
+    }
+
+    pub fn toggle_card_stays(&self) {
+        let mut s = self.settings.borrow_mut();
+        s.card_stays = !s.card_stays;
+        s.save();
+        drop(s);
+        self.dash.redraw();
+    }
+
     fn menu(&self) {
-        enum Do { Open(Option<String>), Tray(String, bool), AllInTray, Startup, Refresh, Exit }
+        enum Do { Open(Option<String>), Tray(String, bool), Disconnect(String), Connect(String), AllInTray, CardStays, Startup, Refresh, Exit }
         let mut acts: Vec<Do> = vec![];
         self.card.hide();
         unsafe {
@@ -270,15 +372,19 @@ impl App {
                 line(sub);
                 add(sub, &card::last_cycle_text(d), MF_STRING, None);
                 add(sub, "Open in BatteryTray", MF_STRING, Some(Do::Open(Some(d.key.clone()))));
+                if d.can_disconnect || d.can_switch() { add(sub, "Disconnect", MF_STRING, Some(Do::Disconnect(d.key.clone()))) }
+                else { add(sub, "To disconnect, switch the device off", MF_STRING, None) }
                 let state = if d.charging { ", charging" } else if d.asleep { ", asleep" } else { "" };
                 let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(format!("{}: {}%{state} ({})", d.name, d.pct, d.via).replace('&', "&&")));
             }
             for q in quiet.iter() { add(m, &format!("{}: connected, no battery level", q.name), MF_STRING, Some(Do::Open(Some(format!("quiet-{}", q.address))))) }
             if devs.is_empty() && quiet.is_empty() { add(m, "No battery devices connected", MF_STRING, None) }
+            for s in self.saved.borrow().iter().filter(|s| s.how != How::Itself) { add(m, &format!("Connect {}", s.name), MF_STRING, Some(Do::Connect(s.key.clone()))) }
             let any = !devs.is_empty();
             drop((devs, quiet));
             line(m);
             add(m, "All devices in the tray (^)", check(self.all_in_tray()), Some(Do::AllInTray));
+            add(m, "Hover card stays open", check(self.settings.borrow().card_stays), Some(Do::CardStays));
             add(m, "Start with Windows", check(shortcuts::starts_with_windows()), Some(Do::Startup));
             if any { add(m, "Tip: drag a device along the strip to reorder it, or onto the ^ to hide it", MF_STRING, None) }
             add(m, "Quick guide", MF_STRING, Some(Do::Open(Some(dashboard::GUIDE.into()))));
@@ -294,6 +400,9 @@ impl App {
             match acts.swap_remove(picked - 1) {
                 Do::Open(k) => self.open_window(k.as_deref()),
                 Do::Tray(k, hide) => self.move_to_tray(&k, hide),
+                Do::Disconnect(k) => self.disconnect(&k),
+                Do::Connect(k) => self.connect(&k),
+                Do::CardStays => self.toggle_card_stays(),
                 Do::AllInTray => self.all_to_tray(!self.all_in_tray()),
                 Do::Startup => { shortcuts::set_startup(!shortcuts::starts_with_windows()); self.dash.redraw() }
                 Do::Refresh => { let _ = self.tx.send(Cmd::Refresh); }
@@ -348,7 +457,9 @@ fn snapshot(dir: &std::path::Path) {
     let settings = a.settings.borrow();
     a.devices.borrow_mut().sort_by_cached_key(|d| (settings.rank(&d.key), d.name.clone()));
     let (devs, quiet) = (a.devices.borrow(), a.quiet.borrow());
-    let view = dashboard::View { devs: &devs, quiet: &quiet, settings: &settings };
+    let example = |name: &str, kind, how| Saved { key: String::new(), name: name.into(), kind, how }; // not the names of real ones
+    let saved = [example("Headphones", Kind::Headset, How::Audio), example("Wireless Controller", Kind::Gamepad, How::Itself)];
+    let view = dashboard::View { devs: &devs, quiet: &quiet, saved: &saved, notes: &a.notes.borrow(), bluetooth_on: a.bluetooth_on.get(), settings: &settings };
     for (light, theme) in [(false, "dark"), (true, "light")] {
         let plate = |b: gfx::Bitmap| { // the strip on a taskbar-coloured plate, so the PNG reads on any page
             let out = gfx::Bitmap::new(b.w + 32, b.h + 16);
@@ -384,7 +495,7 @@ mod tests {
     use super::*;
     #[test] fn a_sleeping_logitech_mouse_stays() {
         start(HWND::default(), settings::Settings::load());
-        let mouse = || Bt { address: String::new(), name: "Test Mouse 7".into(), pct: 70, hands_free: false, via: "2.4 GHz", charging: false, kind: Some(Kind::Mouse) };
+        let mouse = || Bt { address: String::new(), name: "Test Mouse 7".into(), pct: 70, hands_free: false, via: "2.4 GHz", charging: false, kind: Some(Kind::Mouse), can_disconnect: false };
         let state = || app().devices.borrow().iter().map(|d| (d.key.clone(), d.pct, d.asleep)).collect::<Vec<_>>();
         logitech::PRESENT.store(true, Relaxed);
         app().apply(None, vec![mouse()], None);

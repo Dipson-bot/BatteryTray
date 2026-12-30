@@ -52,7 +52,7 @@ fn device(ask: &mut dyn FnMut(u8, u8, &[u8]) -> Option<Answer>) -> Option<Bt> {
         kind = match ask(i, 2, &[])?[0] { 0 | 2 => Some(Kind::Keyboard), 3..=5 => Some(Kind::Mouse), 8 => Some(Kind::Headset), _ => None };
     }
     if name.is_empty() { name = "Logitech device".into() }
-    Some(Bt { address: String::new(), name, pct, hands_free: false, via: "2.4 GHz", charging, kind })
+    Some(Bt { address: String::new(), name, pct, hands_free: false, via: "2.4 GHz", charging, kind, can_disconnect: false })
 }
 
 /// Level and charging from the answer of one of the three battery features.

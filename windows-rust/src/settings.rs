@@ -2,23 +2,25 @@
 //!   order=key1,key2,...  the user's device order on the taskbar strip
 //!   tray=key1,...        devices hidden in the notification area (behind the ^ arrow) instead of on the strip
 //!   newtray=0|1          new devices start in the notification area too
+//!   cardstays=0|1        the hover card stays open while the cursor is on it
 //! (versions 1.1-1.2 wrote "mode=tray" for "every device in the notification area"; read as such.)
 use std::{fs, path::PathBuf};
 
 pub fn dir() -> PathBuf { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("BatteryTray") }
 
 #[derive(Default)]
-pub struct Settings { pub order: Vec<String>, pub tray: Vec<String>, pub new_to_tray: bool, legacy_all_tray: bool }
+pub struct Settings { pub order: Vec<String>, pub tray: Vec<String>, pub new_to_tray: bool, pub card_stays: bool, legacy_all_tray: bool }
 
 impl Settings {
     pub fn load() -> Settings {
-        let mut s = Settings::default();
+        let mut s = Settings { card_stays: true, ..Default::default() };
         for (k, v) in fs::read_to_string(dir().join("settings.txt")).unwrap_or_default().lines().filter_map(|l| l.split_once('=')) {
             let list = || v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
             match k {
                 "order" => s.order = list(),
                 "tray" => s.tray = list(),
                 "newtray" => s.new_to_tray = v.trim() == "1",
+                "cardstays" => s.card_stays = v.trim() != "0",
                 "mode" if v.trim() == "tray" => (s.new_to_tray, s.legacy_all_tray) = (true, true),
                 _ => {}
             }
@@ -28,7 +30,7 @@ impl Settings {
 
     pub fn save(&self) {
         let _ = fs::create_dir_all(dir());
-        let _ = fs::write(dir().join("settings.txt"), format!("order={}\r\ntray={}\r\nnewtray={}\r\n", self.order.join(","), self.tray.join(","), self.new_to_tray as i32));
+        let _ = fs::write(dir().join("settings.txt"), format!("order={}\r\ntray={}\r\nnewtray={}\r\ncardstays={}\r\n", self.order.join(","), self.tray.join(","), self.new_to_tray as i32, self.card_stays as i32));
     }
 
     pub fn in_tray(&self, key: &str) -> bool { self.tray.iter().any(|k| k == key) }
@@ -36,6 +38,12 @@ impl Settings {
     pub fn set_tray(&mut self, key: &str, hide: bool) {
         self.tray.retain(|k| k != key);
         if hide { self.tray.push(key.into()) }
+    }
+
+    /// The key this device already has here, also when it was paired again under another address.
+    pub fn known(&self, key: &str) -> Option<String> {
+        let address = key.strip_prefix("bt-")?;
+        self.order.iter().find(|k| k.strip_prefix("bt-").is_some_and(|a| crate::devices::same_device(a, address))).cloned()
     }
 
     /// A device seen for the first time: remembered, and put in the notification area if new devices go there.

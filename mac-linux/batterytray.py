@@ -322,64 +322,16 @@ def line(p):
 class History:
     def __init__(self, key=None, points=None):
         self.file = history_file(key) if key else None
-        self.stats_file = os.path.join(DATA_DIR, f"stats-{key}.txt") if key else None
         self.points = self.load() if points is None else points
         self.doubt = False  # the last reading was far off and waits for a second one
         self.pending_active = 0  # seconds of use not yet written with a point
-        # lifetime counters (not limited to the points kept): charges seen, % discharged since tracking began
-        self.since, self.charges, self.discharged = datetime.now(timezone.utc), 0, 0
-        self.low = -1  # lowest level since the last charge: only new lows count as used, so flipping levels count once
-        self.counted = None  # readings up to here are in the counters; one is counted once those around it are known
-        # counters from before version 3 took noise for charges: start again from the readings still on disk
-        if not (self.file and self.load_stats()) and self.points:
-            self.since = self.points[0].t
+        self.since = self.points[0].t if self.points else datetime.now(timezone.utc)  # the first reading still kept
         self.settle()
 
-    def load_stats(self):
-        try:
-            with open(self.stats_file, encoding="utf-8") as f:
-                kv = dict(ln.strip().split("=", 1) for ln in f if "=" in ln)
-            if kv.get("v") != "3":
-                return False
-            since, counted = from_ticks(kv["since"]), from_ticks(kv["counted"]) if int(kv["counted"]) else None
-            self.charges, self.discharged, self.low = int(kv["charges"]), int(kv["discharged"]), int(kv["low"])
-            self.since, self.counted = since, counted
-            return True
-        except (OSError, KeyError, ValueError, OverflowError):
-            self.charges, self.discharged, self.low = 0, 0, -1
-            return False
-
     def settle(self):
-        """Works out the settled levels (what everything is learned from) and counts the readings old enough to be sure of."""
+        """Works out the settled levels: what everything is learned from."""
         self.levels = settled(self.points)
         self.rise = rise_for(self.points, self.levels)
-        self.count_until(datetime.now(timezone.utc) - SETTLE)
-
-    def count_until(self, end):
-        for i, p in enumerate(self.levels):
-            if self.counted and p.t <= self.counted:
-                continue
-            if p.t > end:
-                break
-            if self.low < 0:
-                self.low = p.pct
-            if not (i and self.levels[i - 1].charging) and (p.charging or p.pct - self.low >= self.rise):
-                self.charges += 1
-                self.low = p.pct
-            elif p.charging:
-                self.low = p.pct
-            elif p.pct < self.low:
-                self.discharged += self.low - p.pct
-                self.low = p.pct
-            self.counted = p.t
-
-    def save_stats(self):
-        try:
-            with open(self.stats_file, "w", encoding="utf-8") as f:
-                f.write(f"v=3\nsince={ticks(self.since)}\ncharges={self.charges}\ndischarged={self.discharged}\n"
-                        f"counted={ticks(self.counted) if self.counted else 0}\nlow={self.low}\n")
-        except OSError:
-            pass
 
     def load(self):
         cut = datetime.now(timezone.utc) - KEEP
@@ -416,7 +368,6 @@ class History:
             return
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            self.save_stats()
             cut = now - KEEP
             if len(self.points) == 1 or self.points[0].t < cut - timedelta(days=7):  # rewrite now and then to drop old points
                 self.points = [x for x in self.points if x.t >= cut]
@@ -916,10 +867,8 @@ class Window:
             tiles = [
                 ("TIME LEFT", *left),
                 ("FULL CHARGE", *full),
-                ("CHARGES", str(h.charges), f"since {h.since.astimezone():%d %b %Y}"),
-                ("FULL CYCLES", f"{h.discharged / 100:.1f}", f"{h.discharged}% used in total"),
             ]
-            tw = (cw - 36) / 4
+            tw = (cw - 12) / 2
             for i, (label, v, sub) in enumerate(tiles):
                 tx = x0 + i * (tw + 12)
                 self.rrect(tx, y, tx + tw, y + 88, 10, tile)
@@ -1070,17 +1019,15 @@ def self_test():
     assert h.level() is not None and h.points[-1].pct == 100
     def counts(levels, charging=()):
         h = History(points=[Point(now - timedelta(hours=len(levels) - i), v, i in charging) for i, v in enumerate(levels)])
-        h.count_until(now)
-        return h.charges, h.discharged
-    assert counts([90, 80, 100, 95], charging=(2,)) == (1, 15), counts([90, 80, 100, 95], charging=(2,))
-    assert counts([60, 50, 60, 50, 60, 50]) == (0, 10), counts([60, 50, 60, 50, 60, 50])  # 10% steps flipping
+        return len(stretches(h.levels, h.rise)) - 1
+    assert counts([90, 80, 100, 95], charging=(2,)) == 1, counts([90, 80, 100, 95], charging=(2,))
+    assert counts([60, 50, 60, 50, 60, 50]) == 0, counts([60, 50, 60, 50, 60, 50])  # 10% steps flipping
     assert len(stretches([Point(now - timedelta(minutes=60 - i * 10), 60 if i % 2 == 0 else 50, False) for i in range(6)], 20)) == 1
-    assert counts([60, 50, 40, 100]) == (1, 20) and counts([80, 79, 95]) == (1, 1)
+    assert counts([60, 50, 40, 100]) == 1 and counts([80, 79, 95]) == 1
     # a keyboard draining 60 -> 53 over 10 h whose readings jump up to 12% for a poll or two is not being charged
     swing = [0, 0, 0, 5, 0, -7, 0, 0, 3, 12, 0, -3]
     h = History(points=[Point(now - timedelta(minutes=600 - m), 60 - m * 7 // 600 + swing[m % 12], False) for m in range(600)])
-    h.count_until(now)
-    assert h.charges == 0 and 5 <= h.discharged <= 10, (h.charges, h.discharged)
+    assert len(stretches(h.levels, h.rise)) == 1
     t = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)
     assert line(Point(t, 80, False, 30)) == f"{ticks(t)},80,0,30\n"
     assert datetime.fromtimestamp((ticks(t) - EPOCH_TICKS) / 1e7, timezone.utc) == t

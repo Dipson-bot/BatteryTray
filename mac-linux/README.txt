@@ -19,8 +19,8 @@ discharges (90 days of history per device). Until half of the battery has been m
 the time left says "roughly"; one use from full to nearly empty gives good numbers.
 
 The window (tray menu > Open BatteryTray; Linux app menu or macOS Spotlight:
-"BatteryTray"): every device with time left, full charge, charges counted, full
-cycles, a 24 h / 3 day / 7 day history chart, battery life and device details.
+"BatteryTray"): every device with time left, full charge, a 24 h /
+3 day / 7 day history chart, battery life and device details.
 The first time it shows the Quick guide: how to use it, what works, what does not.
 
 Linux (Ubuntu, Linux Mint, Fedora; other apt/dnf distros)

@@ -8,9 +8,9 @@ The first time you open it, a short **Quick guide** explains how it works and wh
 
 ![The Quick guide: on the taskbar, what works, what does not work, a device is missing, how time left is learned](docs/window-guide-light.png)
 
-Open **BatteryTray** from the Start menu (or click a device on the taskbar) for the full window: every device, its learned estimates, how many times it was charged, its history and its details.
+Open **BatteryTray** from the Start menu (or click a device on the taskbar) for the full window: every device, its learned estimates, its history and its details.
 
-![The BatteryTray window: mouse at 100% with time left, full charge, charges, full cycles, battery history and device details](docs/window-mouse-dark.png)
+![The BatteryTray window: mouse at 100% with time left, full charge, battery history and device details](docs/window-mouse-dark.png)
 
 ![The BatteryTray window in light mode, keyboard selected](docs/window-keyboard-light.png)
 
@@ -31,15 +31,15 @@ Hover a device on the taskbar for a quick card:
 | Every connected battery device | ✓ | ✓ | ✓ |
 | Level, charging, asleep | ✓ | ✓ | ✓ |
 | Time left and full-charge estimate, learned from use | ✓ | ✓ | ✓ |
-| Charges counted and full cycles used | ✓ | ✓ | ✓ |
 | History chart (24 h / 3 days / 7 days) with forecast | ✓ | ✓ | ✓ |
 | Device details (firmware, IDs, manufacturer, polling rate…) | ✓ | ✓ | ✓ |
 | Hover card, drag to reorder or to hide behind ^ | ✓ | – | – |
+| Disconnect and Connect a device, Bluetooth on or off | ✓ | – | – |
 | Starts at sign-in | ✓ (one click) | ✓ (installer) | ✓ (installer) |
 
 ### The window
 
-- **Devices** on the left, the selected one on the right: level, **time left**, how long a **full charge** lasts, how many times it was **charged** and how many **full cycles** it has used (counted since BatteryTray first saw it, beyond the 90-day history).
+- **Devices** on the left, the selected one on the right: level, **time left** and how long a **full charge** lasts.
 - **Battery history** for the last 24 hours, 3 days or 7 days, with a forecast at the learned rate.
 - **Battery life:** drain per hour of use and per day, the last full charge as measured, tracking start.
 - **Quick guide**, bottom left: how to use it, what works, what does not, and what to do when a device is missing.
@@ -55,7 +55,11 @@ Each device can sit on the **taskbar strip** next to the clock, or be **hidden i
 - **Bring one back:** right-click → the device → **Show on the taskbar**, or its switch in the window.
 - **Hide all:** right-click → **All devices in the tray (^)**, or the switch in the window. New devices then start there too.
 - In the tray, Windows lets you drag an icon out onto the taskbar corner or back behind the ^ arrow, and remembers each device's place across sleeps, reconnects and restarts.
-- **Click** a device (strip or tray) to open the window on it; **hover** for its card; **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Quick guide, Refresh and Exit.
+- **Disconnect one:** the **Disconnect** button on its hover card or in the window, or right-click → the device → **Disconnect**. It stays paired. Earbuds, headsets and other classic Bluetooth devices disconnect at once. Bluetooth LE keyboards and mice and the HS6219 receiver have no such command in Windows, so they are switched off on this PC instead: Windows asks for permission, and they stay off until you choose **Connect** or restart Windows. Not available for devices on a Logitech receiver.
+- **Connect one:** paired devices that are not connected are listed in the window under **Not connected**; click **Connect** there or in the right-click menu. A headset must be switched on and in range. Keyboards, mice and controllers connect by themselves when you switch them on.
+- **Bluetooth on or off:** the **Bluetooth** switch at the bottom left of the window, the same as the one in Windows.
+- **Taskbar or tray, per device:** the **On the taskbar** switch next to the device's name in the window.
+- **Click** a device (strip or tray) to open the window on it; **hover** for its card, which stays open while you point at it (turn off **Hover card stays open** in the window or the menu to have it close at once); **right-click** for each device's status and placement, **Open BatteryTray**, **Start with Windows**, Quick guide, Refresh and Exit.
 
 ## Supported devices
 
@@ -122,6 +126,7 @@ On macOS and Linux the menu bar / tray icon shows the **lowest** battery of all 
 - It copes with imperfect batteries:
   - levels that swing up and down are smoothed, and only a real charge starts a new cycle;
   - a single wrong level right after a device connects is not shown;
+  - a keyboard or mouse that takes a new Bluetooth address when it is paired again keeps its history (Windows);
   - devices that report in steps (100, 80, 60…) are measured from the moment one level is reached to the next.
 
 **How accurate is it?**

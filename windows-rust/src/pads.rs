@@ -124,7 +124,7 @@ fn add_xbox(found: &mut Vec<Bt>, quiet: &[Quiet], levels: Vec<i32>) {
 }
 
 fn push(found: &mut Vec<Bt>, address: String, name: &str, via: &'static str, pct: i32, charging: bool) {
-    numbered(found, Bt { address, name: name.into(), pct, hands_free: false, via, charging, kind: Some(Kind::Gamepad) });
+    numbered(found, Bt { address, name: name.into(), pct, hands_free: false, via, charging, kind: Some(Kind::Gamepad), can_disconnect: false });
 }
 
 /// Two devices of one name get a number.

@@ -7,6 +7,7 @@ use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::Invalidate
 pub const LOW: i32 = 15;
 pub const W: f32 = 328.0;
 pub const H: f32 = 326.0;
+const GRACE: u32 = 8; // checks of 50 ms: time to cross the gap between the taskbar and the card
 
 pub fn low_color(light: bool) -> Color { if light { rgb(196, 43, 28) } else { rgb(255, 99, 97) } }
 pub fn accent(d: &Device, light: bool) -> Color {
@@ -17,10 +18,14 @@ pub fn accent(d: &Device, light: bool) -> Color {
 fn back(light: bool) -> Color { if light { gray(250) } else { gray(32) } }
 
 #[derive(Default)]
-pub struct Card { hwnd: Cell<HWND>, pub key: RefCell<String>, pub visible: Cell<bool>, anchor: Cell<RECT> }
+pub struct Card { hwnd: Cell<HWND>, pub key: RefCell<String>, pub visible: Cell<bool>, anchor: Cell<RECT>, away: Cell<u32> }
+
+/// The Disconnect button, only on a card that can be clicked: x, y, width, height, below everything else.
+fn button(d: &Device) -> Option<(f32, f32, f32, f32)> { ((d.can_disconnect || d.can_switch()) && app().settings.borrow().card_stays).then_some((18.0, H, W - 36.0, 30.0)) }
+fn height(d: &Device) -> f32 { button(d).map_or(H, |(_, y, _, h)| y + h + 16.0) }
 
 impl Card {
-    /// Shows the device's card above `item`, until the cursor leaves `anchor`.
+    /// Shows the device's card above `item`, until the cursor leaves `anchor` (and the card, if it stays).
     pub fn show(&self, key: &str, item: RECT, anchor: RECT) {
         let light = win::taskbar_light();
         if self.hwnd.get().is_invalid() {
@@ -30,8 +35,10 @@ impl Card {
         let h = self.hwnd.get();
         *self.key.borrow_mut() = key.into();
         self.anchor.set(anchor);
+        self.away.set(0);
+        let tall = app().devices.borrow().iter().find(|d| d.key == key).map_or(H, height);
         let s = win::scale_at(anchor);
-        let (area, w, ht, m) = (win::work_area(anchor), (W * s) as i32, (H * s) as i32, (8.0 * s) as i32);
+        let (area, w, ht, m) = (win::work_area(anchor), (W * s) as i32, (tall * s) as i32, (8.0 * s) as i32);
         let x = ((item.left + item.right - w) / 2).min(area.right - w - m).max(area.left + m);
         // above the taskbar, or above the icon when it sits higher up (hidden-icons flyout)
         let y = (area.bottom.min(item.top) - ht - (10.0 * s) as i32).max(area.top);
@@ -49,8 +56,24 @@ impl Card {
 
     pub fn hide(&self) { if self.visible.replace(false) { unsafe { let _ = ShowWindow(self.hwnd.get(), SW_HIDE); } } }
 
-    /// Only while over the strip or the icon itself, so it never lingers over other taskbar widgets.
-    pub fn check(&self) { if self.visible.get() && !win::contains(self.anchor.get(), win::cursor()) { self.hide() } }
+    /// Only while over the strip, the icon or (if it stays) the card itself, so it never lingers over other taskbar widgets.
+    pub fn check(&self) {
+        if !self.visible.get() { return }
+        let (stays, c, mut r) = (app().settings.borrow().card_stays, win::cursor(), RECT::default());
+        let _ = unsafe { GetWindowRect(self.hwnd.get(), &mut r) };
+        if win::contains(self.anchor.get(), c) || stays && win::contains(r, c) { return self.away.set(0) }
+        self.away.set(self.away.get() + 1);
+        if !stays || self.away.get() > GRACE { self.hide() }
+    }
+
+    /// The device to disconnect when the button is at this point of the card.
+    fn hit(&self, h: HWND, l: LPARAM) -> Option<String> {
+        let s = unsafe { GetDpiForWindow(h) } as f32 / 96.0;
+        let (px, py) = (l.0 as i16 as f32 / s, (l.0 >> 16) as i16 as f32 / s);
+        let (devs, key) = (app().devices.borrow(), self.key.borrow());
+        let (x, y, w, h) = button(devs.iter().find(|d| d.key == *key)?)?;
+        (px >= x && px < x + w && py >= y && py < y + h).then(|| key.clone())
+    }
 }
 
 extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -62,6 +85,9 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if let Some(d) = devs.iter().find(|d| d.key == *key) { draw(g, d, unsafe { GetDpiForWindow(h) } as f32 / 96.0, light) }
         }),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_LBUTTONUP => if let Some(k) = app().card.hit(h, l) { app().disconnect(&k) },
+        WM_MOUSEMOVE => unsafe { SetCursor(LoadCursorW(None, if app().card.hit(h, l).is_some() { IDC_HAND } else { IDC_ARROW }).ok()); },
+        WM_SETCURSOR => return LRESULT(1), // set by WM_MOUSEMOVE
         _ => return unsafe { DefWindowProcW(h, m, w, l) },
     }
     LRESULT(0)
@@ -69,7 +95,7 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 /// Card as a picture with rounded corners, for README screenshots.
 pub fn snapshot(d: &Device, s: f32, light: bool) -> Bitmap {
-    let b = Bitmap::new((W * s) as i32, (H * s) as i32);
+    let b = Bitmap::new((W * s) as i32, (height(d) * s) as i32);
     let (g, w, h) = (b.graphics(), b.w as f32, b.h as f32);
     g.round(back(light), 0.5, 0.5, w - 1.0, h - 1.0, 8.0 * s);
     g.round_border(if light { gray(224) } else { gray(66) }, 0.5, 0.5, w - 1.0, h - 1.0, 8.0 * s);
@@ -167,6 +193,11 @@ fn draw(g: &G, d: &Device, s: f32, light: bool) {
     // footer: the last complete charge cycle, as measured
     g.line(faint, 1.0, DashStyleSolid, pt(pad, y), pt(pad + w, y));
     g.text(&g.fit(&last_cycle_text(d), &small, w), &small, dim, pad, y + 9.0 * s);
+    if let Some((x, y, w, h)) = button(d) {
+        g.round(tile, x * s, y * s, w * s, h * s, 6.0 * s);
+        g.round_border(faint, x * s, y * s, w * s, h * s, 6.0 * s);
+        g.text_center("Disconnect", &small, fg, x * s, y * s, w * s, h * s);
+    }
 }
 
 /// "Time left" and "Full charge", each as a value and a line under it.

@@ -177,18 +177,12 @@ fn learn(levels: &[Point], rise: i32) -> Option<Learned> {
 
 pub struct History {
     file: PathBuf,
-    stats: PathBuf,
+    earlier: Vec<PathBuf>, // files of this device from before it was paired again, until they are merged into its own
     pub points: Vec<Point>,
     pub levels: Vec<Point>, // the same readings without the noise: what everything is learned from
     rise: i32, // what counts as a charge for this device
     doubt: bool, // the last reading was far off and waits for a second one
     pending_active: i32, // seconds of use not yet written with a point
-    // lifetime counters (not limited to the points kept)
-    pub since: Ticks,
-    pub charges: i32,
-    pub discharged: i32,
-    counted: Ticks, // readings up to here are in the counters; a reading is counted once the ones around it are known
-    low: i32, // lowest level since the last charge (-1 unknown): only new lows count as used, so flipping levels count once
 }
 
 impl History {
@@ -197,53 +191,21 @@ impl History {
         let dir = crate::settings::dir();
         let file = dir.join(if key == "mouse" { "history.csv".into() } else { format!("history-{key}.csv") });
         let cut = now() - KEEP;
-        let points = fs::read_to_string(&file).unwrap_or_default().lines().filter_map(parse_line).filter(|p| p.t > cut).collect();
-        let mut h = History { file, stats: dir.join(format!("stats-{key}.txt")), levels: vec![], points, rise: CHARGE_RISE, doubt: false, pending_active: 0, since: now(), charges: 0, discharged: 0, counted: 0, low: -1 };
-        // counters from before version 2 took noise for charges: start again from the readings still on disk
-        if !h.load_stats() { if let Some(p) = h.points.first() { h.since = p.t } }
+        let earlier: Vec<PathBuf> = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| {
+            let other = p.file_name().and_then(|n| n.to_str()?.strip_prefix("history-bt-")?.strip_suffix(".csv"));
+            *p != file && other.zip(key.strip_prefix("bt-")).is_some_and(|(a, b)| crate::devices::same_device(a, b))
+        }).collect();
+        let mut points: Vec<Point> = earlier.iter().chain([&file]).flat_map(|f| fs::read_to_string(f).unwrap_or_default().lines().filter_map(parse_line).collect::<Vec<_>>()).filter(|p| p.t > cut).collect();
+        points.sort_by_key(|p| p.t);
+        let mut h = History { file, earlier, levels: vec![], points, rise: CHARGE_RISE, doubt: false, pending_active: 0 };
         h.settle();
         h
     }
 
-    fn load_stats(&mut self) -> bool {
-        let text = fs::read_to_string(&self.stats).unwrap_or_default();
-        let get = |k: &str| text.lines().filter_map(|l| l.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| v.trim());
-        let num = |k: &str| get(k).and_then(|v| v.parse::<i64>().ok());
-        let (Some("3"), Some(since), Some(charges), Some(discharged), Some(counted), Some(low)) =
-            (get("v"), num("since"), num("charges"), num("discharged"), num("counted"), num("low")) else { return false };
-        (self.since, self.charges, self.discharged, self.counted, self.low) = (since, charges as i32, discharged as i32, counted, low as i32);
-        true
-    }
-
-    fn save_stats(&self) {
-        let _ = fs::write(&self.stats, format!("v=3\r\nsince={}\r\ncharges={}\r\ndischarged={}\r\ncounted={}\r\nlow={}\r\n", self.since, self.charges, self.discharged, self.counted, self.low));
-    }
-
-    /// Works out the settled levels and adds the readings that are old enough to be sure of to the counters.
+    /// Works out the settled levels.
     fn settle(&mut self) {
         self.levels = settled(&self.points);
         self.rise = rise_for(&self.points, &self.levels);
-        self.count_until(now() - SETTLE);
-    }
-
-    fn count_until(&mut self, end: Ticks) {
-        for i in 0..self.levels.len() {
-            let p = self.levels[i];
-            if p.t <= self.counted { continue }
-            if p.t > end { break }
-            let was_charging = i > 0 && self.levels[i - 1].charging;
-            if self.low < 0 { self.low = p.pct }
-            if !was_charging && (p.charging || p.pct - self.low >= self.rise) {
-                self.charges += 1;
-                self.low = p.pct;
-            } else if p.charging {
-                self.low = p.pct;
-            } else if p.pct < self.low {
-                self.discharged += self.low - p.pct;
-                self.low = p.pct;
-            }
-            self.counted = p.t;
-        }
     }
 
     /// One point per change, at least every 10 minutes. used = seconds of use since the last reading.
@@ -259,12 +221,13 @@ impl History {
         self.points.push(p);
         self.settle();
         let _ = fs::create_dir_all(crate::settings::dir());
-        self.save_stats();
         // history is a nice-to-have; never stop the strip over a failed write
-        if self.points.len() == 1 || self.points[0].t < t - KEEP - 7 * DAY { // rewrite now and then to drop old points
+        if self.points.len() == 1 || !self.earlier.is_empty() || self.points[0].t < t - KEEP - 7 * DAY { // rewrite now and then to drop old points
             self.points.retain(|x| x.t >= t - KEEP);
             self.levels.retain(|x| x.t >= t - KEEP);
-            let _ = fs::write(&self.file, self.points.iter().map(line).collect::<String>());
+            if fs::write(&self.file, self.points.iter().map(line).collect::<String>()).is_ok() {
+                for f in self.earlier.drain(..) { let _ = fs::rename(&f, f.with_extension("csv.old")); }
+            }
         } else if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(&self.file) {
             let _ = f.write_all(line(&p).as_bytes());
         }
@@ -278,6 +241,9 @@ impl History {
         if now() - last.t <= 30 * MIN { pts.push(Point { t: now(), ..*last }) }
         Some(median_near(&pts, pts.len() - 1, window_for(&self.points)))
     }
+
+    /// The first reading still kept.
+    pub fn since(&self) -> Ticks { self.points.first().map_or_else(now, |p| p.t) }
 
     pub fn learned(&self) -> Option<Learned> { learn(&self.levels, self.rise) }
 
@@ -306,15 +272,11 @@ mod tests {
     fn chg(hours_ago: f64, pct: i32) -> Point { Point { charging: true, ..p(hours_ago, pct) } }
     fn used(hours_ago: f64, pct: i32, h: i32) -> Point { Point { active: h * 3600, ..p(hours_ago, pct) } }
     fn hist(pts: &[Point]) -> History {
-        let mut h = History { file: "".into(), stats: "".into(), points: pts.to_vec(), levels: vec![], rise: 0, doubt: false, pending_active: 0, since: 0, charges: 0, discharged: 0, counted: 0, low: -1 };
+        let mut h = History { file: "".into(), earlier: vec![], points: pts.to_vec(), levels: vec![], rise: 0, doubt: false, pending_active: 0 };
         h.settle();
         h
     }
-    fn count(pts: &[Point]) -> (i32, i32) {
-        let mut h = hist(pts);
-        h.count_until(now());
-        (h.charges, h.discharged)
-    }
+    fn charges(h: &History) -> usize { stretches(&h.levels, h.rise).len() - 1 }
     /// A mouse that shows each level for its own number of hours of use, a reading every 10 minutes, 8 h of use a day.
     fn mouse(charges: usize) -> Vec<Point> {
         let one: Vec<i32> = [(100, 7), (80, 13), (60, 4), (30, 2), (5, 1)].iter().flat_map(|(l, h)| vec![*l; h * 6]).collect();
@@ -352,7 +314,7 @@ mod tests {
         let dir = std::env::temp_dir().join("BatteryTray-test");
         std::env::set_var("LOCALAPPDATA", &dir);
         let mut h = hist(&[p(20.0, 80), p(19.0, 80)]);
-        (h.file, h.stats) = (dir.join("h.csv"), dir.join("s.txt"));
+        h.file = dir.join("h.csv");
         h.record(9, false, 20);
         assert_eq!(h.level(), Some(80));
         h.record(80, false, 20);
@@ -360,22 +322,40 @@ mod tests {
         h.record(100, false, 20); // charged while it was away: believed at the second reading
         h.record(100, false, 20);
         assert_eq!(h.points.last().unwrap().pct, 100);
+        // paired again under another address: one history, and the earlier file is kept under another name
+        let (old, new) = (dir.join("BatteryTray/history-bt-a1b2c3d469f6.csv"), dir.join("BatteryTray/history-bt-a1b2c3d46cf6.csv"));
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&old, [p(9.0, 90), p(8.0, 60), p(7.0, 100), p(6.0, 90)].iter().map(line).collect::<String>()).unwrap();
+        fs::write(&new, line(&p(2.0, 80))).unwrap();
+        fs::write(dir.join("BatteryTray/history-bt-a1b2c3d4ffff.csv"), line(&p(3.0, 5))).unwrap(); // another device
+        let mut h = History::open("bt-a1b2c3d46cf6");
+        assert_eq!((h.points.len(), charges(&h)), (5, 1));
+        h.record(80, false, 20);
+        assert!(!old.exists() && old.with_extension("csv.old").exists());
+        assert_eq!(History::open("bt-a1b2c3d46cf6").points.len(), 6);
         let _ = fs::remove_dir_all(dir);
     }
     #[test] fn charge_counts() {
         let flip: Vec<_> = (0..6).map(|i| p(1.0 - i as f64 / 6.0, if i % 2 == 0 { 60 } else { 50 })).collect(); // earbuds between two steps
-        assert_eq!(count(&flip), (0, 10));
-        assert_eq!(stretches(&flip, 20).len(), 1);
-        assert_eq!(count(&[p(3.0, 60), p(2.0, 50), p(1.0, 40), p(0.0, 100)]), (1, 20));
-        assert_eq!(count(&[p(2.0, 80), p(1.0, 79), p(0.0, 95)]), (1, 1));
+        assert_eq!(charges(&hist(&flip)), 0);
+        assert_eq!(charges(&hist(&[p(3.0, 60), p(2.0, 50), p(1.0, 40), p(0.0, 100)])), 1);
+        assert_eq!(charges(&hist(&[p(2.0, 80), p(1.0, 79), p(0.0, 95)])), 1);
     }
     #[test] fn readings_that_swing_are_not_charges() {
         // a keyboard draining 60 -> 53 over 10 h whose readings jump up to 12% for a poll or two, every few minutes
         let keyboard: Vec<_> = (0..600).map(|m| p((600 - m) as f64 / 60.0, 60 - m * 7 / 600 + [0, 0, 0, 5, 0, -7, 0, 0, 3, 12, 0, -3][m as usize % 12])).collect();
-        let (charges, used) = count(&keyboard);
-        assert!(charges == 0 && (5..=10).contains(&used), "{charges} charges, {used}% used");
+        assert_eq!(charges(&hist(&keyboard)), 0);
         // a mouse that says 9% for one poll after reconnecting
-        assert_eq!(count(&[p(5.0, 9), p(4.995, 80), p(4.9, 80), p(4.8, 80), p(2.0, 9), p(1.995, 80), p(1.9, 80), p(1.8, 80)]), (0, 0));
+        assert_eq!(charges(&hist(&[p(5.0, 9), p(4.995, 80), p(4.9, 80), p(4.8, 80), p(2.0, 9), p(1.995, 80), p(1.9, 80), p(1.8, 80)])), 0);
+    }
+    /// cargo test on_this_data -- --ignored --nocapture, with LOCALAPPDATA set to a folder that holds a copy of BatteryTray
+    #[test] #[ignore] fn on_this_data() {
+        for key in std::env::var("KEYS").unwrap().split(',') {
+            let h = History::open(key);
+            println!("== {key}: {} readings since {}, rise {}, level {:?}, {} earlier", h.points.len(), date(h.since(), true), h.rise, h.level(), h.earlier.len());
+            if let Some(l) = h.learned() { println!("full {:.1} h, left {:.1} h, pace {:?}, sure {}, measured {}", l.full(), l.left(h.level().unwrap()), l.pace, l.sure(), l.seen.iter().filter(|s| **s).count()) }
+            for s in stretches(&h.levels, h.rise) { let (a, b) = (h.levels[s.from], h.levels[s.to]); println!("  {} {}% -> {} {}%, use {:.1} h", date(a.t, true), a.pct, date(b.t, true), b.pct, h.levels[s.from + 1..=s.to].iter().map(|p| p.active as f64 / 3600.0).sum::<f64>()) }
+        }
     }
     #[test] fn file_lines() {
         assert_eq!(parse_line("639000000000000000,80,1").map(|p| (p.pct, p.charging, p.active)), Some((80, true, 0)));

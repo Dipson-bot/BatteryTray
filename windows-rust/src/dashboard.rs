@@ -1,8 +1,8 @@
 //! The BatteryTray window: every device on the left; the selected one on the right with its level, learned
-//! estimates, charge counts, history chart (24 h / 3 days / 7 days) and device details. Opened from the Start menu,
+//! estimates, history chart (24 h / 3 days / 7 days) and device details. Opened from the Start menu,
 //! by clicking a device on the taskbar, or from the right-click menu. Closed, it uses no memory.
 use crate::{app, card::*, devices::*, gfx::*, history::*, settings::Settings, shortcuts, win};
-use std::cell::{Cell, RefCell};
+use std::{cell::{Cell, RefCell}, collections::HashMap};
 use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::InvalidateRect}, UI::{HiDpi::*, WindowsAndMessaging::*}}};
 
 pub const W: f32 = 1000.0;
@@ -11,16 +11,16 @@ const SIDE: f32 = 280.0;
 pub const GUIDE: &str = "guide"; // selected like a device
 
 const GUIDE_TEXT: [(&str, &str); 6] = [
-    ("On the taskbar", "Point at a device for its card, click it for this window, right-click it for the menu. Drag a device sideways to reorder it, or onto the ^ arrow to hide it there."),
+    ("On the taskbar", "Point at a device for its card, click it for this window, right-click it for the menu. Move onto the card to click its Disconnect button; to have the card close at once instead, turn off \"Hover card stays open\". Drag a device sideways to reorder it, or onto the ^ arrow to hide it there."),
     ("What works", "Bluetooth keyboards, mice, headphones, speakers and pens that show a percentage in Windows Settings › Bluetooth & devices. Xbox, PlayStation (DualShock 4, DualSense) and Nintendo Switch controllers. Mice and keyboards on a Logitech Unifying, Bolt or Lightspeed receiver, and a mouse on the HS6219 receiver (USB ID 32C2:0027)."),
     ("What does not work", "Other 2.4 GHz USB receivers (Razer, Corsair, headset dongles and so on): each brand keeps its battery level to its own app. If the device also has Bluetooth, connect it that way. Wired devices and speakers that do not report a level have nothing to show."),
     ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE. A PlayStation controller on Bluetooth sends its level only after a game or Steam has used it, or on the cable. Xbox and Switch controllers may know only a few steps, such as 100, 60, 25."),
     ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
-    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. Nothing is sent to the internet."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. The switch next to a device's name puts it on the taskbar or behind the ^ arrow. Disconnect and Connect work at once for earbuds and headsets; Bluetooth 5.0 keyboards and mice and the HS6219 mouse are switched off and on in Windows instead, which needs your permission. Nothing is sent to the internet."),
 ];
 
 #[derive(Clone)]
-enum Act { Select(String), Range(i32), Startup, AllInTray, OnTaskbar(String) }
+enum Act { Select(String), Range(i32), Startup, AllInTray, CardStays, Bluetooth, OnTaskbar(String), Disconnect(String), Connect(String) }
 
 pub struct Dashboard {
     pub hwnd: Cell<HWND>,
@@ -39,7 +39,7 @@ impl Default for Dashboard {
     }
 }
 
-pub struct View<'a> { pub devs: &'a [Device], pub quiet: &'a [Quiet], pub settings: &'a Settings }
+pub struct View<'a> { pub devs: &'a [Device], pub quiet: &'a [Quiet], pub saved: &'a [Saved], pub notes: &'a HashMap<String, &'static str>, pub bluetooth_on: bool, pub settings: &'a Settings }
 
 impl Dashboard {
     pub fn open(&self, key: Option<&str>) {
@@ -83,6 +83,10 @@ impl Dashboard {
             Act::Range(h) => self.range.set(h),
             Act::Startup => shortcuts::set_startup(!shortcuts::starts_with_windows()),
             Act::AllInTray => app().all_to_tray(!app().all_in_tray()),
+            Act::CardStays => app().toggle_card_stays(),
+            Act::Bluetooth => app().toggle_bluetooth(),
+            Act::Connect(k) => app().connect(&k),
+            Act::Disconnect(k) => app().disconnect(&k),
             Act::OnTaskbar(k) => { let hidden = app().settings.borrow().in_tray(&k); app().move_to_tray(&k, !hidden) }
         }
         self.redraw();
@@ -100,6 +104,10 @@ impl Dashboard {
         let (body, bold) = (Font::new(TEXT, 13.0 * s, false), Font::new(TEXT, 13.0 * s, true));
         let (small, caps) = (Font::new(TEXT, 12.0 * s, false), Font::new(TEXT, 10.5 * s, true));
         g.clear(bg);
+        let switch = |on: bool, x: f32, y: f32| {
+            g.round(if on { rgb(0, 120, 212) } else if light { gray(200) } else { gray(80) }, x, y, 36.0 * s, 20.0 * s, 10.0 * s);
+            g.dot(WHITE, x + if on { 26.0 } else { 10.0 } * s, y + 10.0 * s, 7.0 * s);
+        };
 
         // the selected device, or the first one when it is gone
         let mut selected = self.selected.borrow_mut();
@@ -153,28 +161,53 @@ impl Dashboard {
         }
         if v.devs.is_empty() && v.quiet.is_empty() { g.text("No battery devices connected", &body, dim, 24.0 * s, y); y += 22.0 * s }
 
+        if !v.saved.is_empty() {
+            // paired in Windows but not connected now
+            y += 8.0 * s;
+            g.text("NOT CONNECTED", &caps, dim, 24.0 * s, y);
+            y += 22.0 * s;
+            for d in v.saved {
+                let button = d.how != How::Itself;
+                let bw = if button { g.width("Connect", &small) + 20.0 * s } else { 0.0 };
+                let room = rw - 76.0 * s - bw;
+                g.text_center(d.kind.glyph(), &icons, dim, rx + 14.0 * s, y + 8.0 * s, 36.0 * s, 36.0 * s);
+                g.text(&g.fit(&d.name, &bold, room), &bold, fg, rx + 62.0 * s, y + 8.0 * s);
+                let note = v.notes.get(&d.key).copied().unwrap_or_default();
+                let line = if !note.is_empty() { note } else { match d.how { How::Itself => "connects when switched on", How::Switch(_) => "off on this PC", How::Audio => "saved" } };
+                g.text(&g.fit(line, &small, room), &small, dim, rx + 62.0 * s, y + 28.0 * s);
+                if button {
+                    let bx = rx + rw - 10.0 * s - bw;
+                    g.round(tile, bx, y + 14.0 * s, bw, 24.0 * s, 12.0 * s);
+                    g.round_border(faint, bx, y + 14.0 * s, bw, 24.0 * s, 12.0 * s);
+                    g.text_center("Connect", &small, fg, bx, y + 14.0 * s, bw, 24.0 * s);
+                    hit(bx, y + 14.0 * s, bw, 24.0 * s, Act::Connect(d.key.clone()));
+                }
+                y += 56.0 * s;
+            }
+        }
+
         // settings at the bottom of the sidebar
-        let by = (ch - 174.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
+        let by = (ch - 204.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
         g.text("SETTINGS", &caps, dim, 24.0 * s, by);
-        let mut toggles = vec![
-            ("Start with Windows".to_string(), shortcuts::starts_with_windows(), Act::Startup),
-            ("All devices in the tray (^)".into(), !v.devs.is_empty() && v.devs.iter().all(|d| v.settings.in_tray(&d.key)), Act::AllInTray),
+        let toggles = [
+            ("Start with Windows", shortcuts::starts_with_windows(), Act::Startup),
+            ("All devices in the tray (^)", !v.devs.is_empty() && v.devs.iter().all(|d| v.settings.in_tray(&d.key)), Act::AllInTray),
+            ("Hover card stays open", v.settings.card_stays, Act::CardStays),
+            ("Bluetooth", v.bluetooth_on, Act::Bluetooth),
         ];
-        if let Some(d) = dev { toggles.push((g.fit(&format!("{} on the taskbar", d.name), &body, sw - 80.0 * s), !v.settings.in_tray(&d.key), Act::OnTaskbar(d.key.clone()))) }
         for (i, (label, on, act)) in toggles.into_iter().enumerate() {
             let (x, y) = (24.0 * s, by + (24.0 + 30.0 * i as f32) * s);
-            g.round(if on { rgb(0, 120, 212) } else if light { gray(200) } else { gray(80) }, x, y, 36.0 * s, 20.0 * s, 10.0 * s);
-            g.dot(WHITE, x + if on { 26.0 } else { 10.0 } * s, y + 10.0 * s, 7.0 * s);
-            g.text(&label, &body, fg, x + 46.0 * s, y + s);
+            switch(on, x, y);
+            g.text(label, &body, fg, x + 46.0 * s, y + s);
             hit(x, y - 4.0 * s, 230.0 * s, 28.0 * s, act);
         }
 
-        let gy = by + 120.0 * s;
+        let gy = by + 150.0 * s;
         if guide { g.round(tile, rx, gy - 5.0 * s, rw, 30.0 * s, 8.0 * s) }
         g.text_center("\u{E897}", &icons, dim, 24.0 * s, gy, 36.0 * s, 20.0 * s);
         g.text("Quick guide", &body, fg, 70.0 * s, gy + s);
         hit(rx, gy - 5.0 * s, rw, 30.0 * s, Act::Select(GUIDE.into()));
-        self.side_content.set(by + 174.0 * s);
+        self.side_content.set(by + 204.0 * s);
         g.unshift();
         // a thin scroll indicator for a side that does not fit
         let bar = |right: f32, scroll: f32, content: f32| if content > ch + 1.0 {
@@ -220,19 +253,31 @@ impl Dashboard {
         g.text_center(d.kind.glyph(), &icon, accent, x0, y, 60.0 * s, 60.0 * s);
         let level = format!("{}%", d.pct);
         g.text_right(&level, &huge, fg, x1, y + 2.0 * s);
-        g.text(&g.fit(&d.name, &h1, w - 96.0 * s - g.width(&level, &huge)), &h1, fg, x0 + 76.0 * s, y + 4.0 * s);
+        let tw = 46.0 * s + g.width("On the taskbar", &small);
+        let name = g.fit(&d.name, &h1, w - 124.0 * s - g.width(&level, &huge) - tw);
+        g.text(&name, &h1, fg, x0 + 76.0 * s, y + 4.0 * s);
+        let tx = x0 + 92.0 * s + g.width(&name, &h1);
+        switch(!v.settings.in_tray(&d.key), tx, y + 9.0 * s);
+        g.text("On the taskbar", &small, dim, tx + 44.0 * s, y + 11.0 * s);
+        hit(tx, y + 5.0 * s, tw, 28.0 * s, Act::OnTaskbar(d.key.clone()));
         g.text(&d.subtitle(), &body, dim, x0 + 77.0 * s, y + 38.0 * s);
+        if d.can_disconnect || d.can_switch() {
+            let label = if v.notes.get(&d.key).is_some_and(|n| !n.is_empty()) { "Disconnecting…" } else { "Disconnect" };
+            let (bx, bw) = (x0 + 91.0 * s + g.width(&d.subtitle(), &body), g.width(label, &small) + 20.0 * s);
+            g.round(tile, bx, y + 35.0 * s, bw, 24.0 * s, 12.0 * s);
+            g.round_border(faint, bx, y + 35.0 * s, bw, 24.0 * s, 12.0 * s);
+            g.text_center(label, &small, fg, bx, y + 35.0 * s, bw, 24.0 * s);
+            hit(bx, y + 35.0 * s, bw, 24.0 * s, Act::Disconnect(d.key.clone()));
+        }
         y += 80.0 * s;
         level_bar(g, d.pct, 20, x0, y, w, 10.0 * s, 5.0 * s, 4.0 * s, faint, accent);
         y += 30.0 * s;
 
         // stat tiles
         let (left, full) = estimates(d);
-        let tw = (w - 36.0 * s) / 4.0;
+        let tw = (w - 12.0 * s) / 2.0;
         for (i, (label, (v, sub))) in [
             ("TIME LEFT", left), ("FULL CHARGE", full),
-            ("CHARGES", (d.hist.charges.to_string(), format!("since {}", date(d.hist.since, false)))),
-            ("FULL CYCLES", (format!("{:.1}", d.hist.discharged as f64 / 100.0), format!("{}% used in total", d.hist.discharged))),
         ].into_iter().enumerate() {
             let x = x0 + i as f32 * (tw + 12.0 * s);
             g.round(tile, x, y, tw, 88.0 * s, 10.0 * s);
@@ -281,12 +326,13 @@ impl Dashboard {
             ("Drain per day", learned.as_ref().and_then(|l| Some(2400.0 / l.full() / l.pace?)).map_or("learning".into(), |v| format!("{}%", short(v)))),
             ("Last full charge", cycle.as_ref().map_or("not measured yet".into(), |c| format!("{}% → {}% in {}", c.from, c.to, hours_text(c.hours)))),
             ("Use in last full charge", cycle.filter(|c| c.use_hours > 0.0).map_or("–".into(), |c| use_hours(c.use_hours))),
-            ("Tracking since", date(d.hist.since, true)),
+            ("Tracking since", date(d.hist.since(), true)),
             ("Readings (90 days)", d.hist.points.len().to_string()),
         ];
         let mut details: Specs = vec![("Type", format!("{}{}", d.kind.name(), if d.kind_from_device { "" } else { " (from name)" }))];
         details.extend(d.specs.iter().cloned());
         if d.specs.is_empty() { details.push(("Details", "reading…".into())) }
+        if !d.can_disconnect && !d.can_switch() { details.push(("To disconnect", "switch the device off".into())) }
         let col = (w - 24.0 * s) / 2.0;
         let mut end = 0f32;
         for (x, head, rows) in [(x0, "Battery life", life), (x0 + col + 24.0 * s, "Device details", details)] {
@@ -313,8 +359,8 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let d = &app().dash;
     match m {
         WM_PAINT => win::paint(h, |g, w, ht| {
-            let (devs, quiet, settings) = (app().devices.borrow(), app().quiet.borrow(), app().settings.borrow());
-            d.draw(g, dpi(h), (w as f32, ht as f32), win::apps_light(), &View { devs: &devs, quiet: &quiet, settings: &settings });
+            let (devs, quiet, saved, settings) = (app().devices.borrow(), app().quiet.borrow(), app().saved.borrow(), app().settings.borrow());
+            d.draw(g, dpi(h), (w as f32, ht as f32), win::apps_light(), &View { devs: &devs, quiet: &quiet, saved: &saved, notes: &app().notes.borrow(), bluetooth_on: app().bluetooth_on.get(), settings: &settings });
         }),
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE | WM_TIMER => d.redraw(),
