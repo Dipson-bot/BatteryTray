@@ -121,7 +121,7 @@ On macOS and Linux the menu bar / tray icon shows the **lowest** battery of all 
 
 From version 2.2.0 on, BatteryTray updates itself. It asks GitHub for a new version shortly after it starts and then every 2 hours, downloads it, compares its size and SHA-256 with what GitHub lists, and tries it out. It is installed at a moment when BatteryTray is not in use; the old version closes only after the new one has shown that it works, otherwise it is put back.
 
-In the menu (on Windows under **Updates**):
+The version is in the window; on Windows with a button to check for updates or to install one. In the menu (on Windows under **Updates**):
 
 - **Check for updates** looks right away.
 - **Update to v… now** appears when a new version is ready.

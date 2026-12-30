@@ -57,7 +57,7 @@ pub struct App {
 
 /// Where the updating thread (update.rs) is. `now`: asked for by hand, so an open window is no reason to wait.
 #[derive(Default)]
-struct Update { tx: Option<Sender<update::Ask>>, checking: bool, ready: Option<String>, now: bool, installing: bool, swapped: bool }
+pub struct Update { tx: Option<Sender<update::Ask>>, checking: bool, ready: Option<String>, now: bool, installing: bool, swapped: bool }
 
 thread_local! { static APP: Cell<Option<&'static App>> = const { Cell::new(None) } }
 /// The one app, on the one UI thread; set before any window that needs it exists.
@@ -384,6 +384,12 @@ impl App {
             update::News::Failed => (u.ready, u.now, u.installing) = (None, false, false),
         }
         drop(u);
+        self.dash.redraw();
+        self.update_tick();
+    }
+
+    fn update_now(&self) {
+        self.update.borrow_mut().now = true;
         self.update_tick();
     }
 
@@ -469,7 +475,7 @@ impl App {
                 Do::Startup => { shortcuts::set_startup(!shortcuts::starts_with_windows()); self.dash.redraw() }
                 Do::Refresh => { let _ = self.tx.send(Cmd::Refresh); }
                 Do::CheckUpdate => self.ask_update(update::Ask::Check),
-                Do::Update => { self.update.borrow_mut().now = true; self.update_tick() }
+                Do::Update => self.update_now(),
                 Do::AutoUpdate => {
                     let mut s = self.settings.borrow_mut();
                     s.update = !s.update;
@@ -514,7 +520,7 @@ fn self_test(version: &str) -> bool {
     let a = app();
     *a.dash.selected.borrow_mut() = dashboard::GUIDE.into();
     let b = gfx::Bitmap::new(dashboard::W as i32, dashboard::H as i32);
-    a.dash.draw(&b.graphics(), 1.0, (b.w as f32, b.h as f32), false, &dashboard::View { devs: &[], quiet: &[], saved: &[], notes: &a.notes.borrow(), bluetooth_on: true, settings: &a.settings.borrow() });
+    a.dash.draw(&b.graphics(), 1.0, (b.w as f32, b.h as f32), false, &dashboard::View { devs: &[], quiet: &[], saved: &[], notes: &a.notes.borrow(), bluetooth_on: true, settings: &a.settings.borrow(), update: &a.update.borrow() });
     version == update::VERSION && a.dash.content.get() > 0.0
 }
 
@@ -541,7 +547,7 @@ fn snapshot(dir: &std::path::Path) {
     let (devs, quiet) = (a.devices.borrow(), a.quiet.borrow());
     let example = |name: &str, kind, how| Saved { key: String::new(), name: name.into(), kind, how }; // not the names of real ones
     let saved = [example("Headphones", Kind::Headset, How::Audio), example("Wireless Controller", Kind::Gamepad, How::Itself)];
-    let view = dashboard::View { devs: &devs, quiet: &quiet, saved: &saved, notes: &a.notes.borrow(), bluetooth_on: a.bluetooth_on.get(), settings: &settings };
+    let view = dashboard::View { devs: &devs, quiet: &quiet, saved: &saved, notes: &a.notes.borrow(), bluetooth_on: a.bluetooth_on.get(), settings: &settings, update: &a.update.borrow() };
     for (light, theme) in [(false, "dark"), (true, "light")] {
         let plate = |b: gfx::Bitmap| { // the strip on a taskbar-coloured plate, so the PNG reads on any page
             let out = gfx::Bitmap::new(b.w + 32, b.h + 16);

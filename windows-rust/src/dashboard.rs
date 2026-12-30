@@ -1,7 +1,7 @@
 //! The BatteryTray window: every device on the left; the selected one on the right with its level, learned
 //! estimates, history chart (24 h / 3 days / 7 days) and device details. Opened from the Start menu,
 //! by clicking a device on the taskbar, or from the right-click menu. Closed, it uses no memory.
-use crate::{app, card::*, devices::*, gfx::*, history::*, settings::Settings, shortcuts, win};
+use crate::{app, card::*, devices::*, gfx::*, history::*, settings::Settings, shortcuts, update, win, Update};
 use std::{cell::{Cell, RefCell}, collections::HashMap};
 use windows::{core::*, Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::InvalidateRect}, UI::{HiDpi::*, WindowsAndMessaging::*}}};
 
@@ -16,11 +16,11 @@ const GUIDE_TEXT: [(&str, &str); 6] = [
     ("What does not work", "Other 2.4 GHz USB receivers (Razer, Corsair, headset dongles and so on): each brand keeps its battery level to its own app. If the device also has Bluetooth, connect it that way. Wired devices and speakers that do not report a level have nothing to show."),
     ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE. A PlayStation controller on Bluetooth sends its level only after a game or Steam has used it, or on the cable. Xbox and Switch controllers may know only a few steps, such as 100, 60, 25."),
     ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
-    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. The switch next to a device's name puts it on the taskbar or behind the ^ arrow. Disconnect and Connect work at once for earbuds and headsets; Bluetooth 5.0 keyboards and mice and the HS6219 mouse are switched off and on in Windows instead, which needs your permission. New versions install themselves from GitHub; right-click a device and choose Updates to turn that off. Nothing about you or your devices is sent."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. The switch next to a device's name puts it on the taskbar or behind the ^ arrow. Disconnect and Connect work at once for earbuds and headsets; Bluetooth 5.0 keyboards and mice and the HS6219 mouse are switched off and on in Windows instead, which needs your permission. New versions install themselves from GitHub; to turn that off, right-click a device and choose Updates. Nothing about you or your devices is sent."),
 ];
 
 #[derive(Clone)]
-enum Act { Select(String), Range(i32), Startup, AllInTray, CardStays, Bluetooth, OnTaskbar(String), Disconnect(String), Connect(String) }
+enum Act { Select(String), Range(i32), Startup, AllInTray, CardStays, Bluetooth, OnTaskbar(String), Disconnect(String), Connect(String), CheckUpdate, UpdateNow }
 
 pub struct Dashboard {
     pub hwnd: Cell<HWND>,
@@ -39,7 +39,7 @@ impl Default for Dashboard {
     }
 }
 
-pub struct View<'a> { pub devs: &'a [Device], pub quiet: &'a [Quiet], pub saved: &'a [Saved], pub notes: &'a HashMap<String, &'static str>, pub bluetooth_on: bool, pub settings: &'a Settings }
+pub struct View<'a> { pub devs: &'a [Device], pub quiet: &'a [Quiet], pub saved: &'a [Saved], pub notes: &'a HashMap<String, &'static str>, pub bluetooth_on: bool, pub settings: &'a Settings, pub update: &'a Update }
 
 impl Dashboard {
     pub fn open(&self, key: Option<&str>) {
@@ -85,6 +85,8 @@ impl Dashboard {
             Act::AllInTray => app().all_to_tray(!app().all_in_tray()),
             Act::CardStays => app().toggle_card_stays(),
             Act::Bluetooth => app().toggle_bluetooth(),
+            Act::CheckUpdate => app().ask_update(update::Ask::Check),
+            Act::UpdateNow => app().update_now(),
             Act::Connect(k) => app().connect(&k),
             Act::Disconnect(k) => app().disconnect(&k),
             Act::OnTaskbar(k) => { let hidden = app().settings.borrow().in_tray(&k); app().move_to_tray(&k, !hidden) }
@@ -187,7 +189,7 @@ impl Dashboard {
         }
 
         // settings at the bottom of the sidebar
-        let by = (ch - 204.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
+        let by = (ch - 236.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
         g.text("SETTINGS", &caps, dim, 24.0 * s, by);
         let toggles = [
             ("Start with Windows", shortcuts::starts_with_windows(), Act::Startup),
@@ -207,7 +209,24 @@ impl Dashboard {
         g.text_center("\u{E897}", &icons, dim, 24.0 * s, gy, 36.0 * s, 20.0 * s);
         g.text("Quick guide", &body, fg, 70.0 * s, gy + s);
         hit(rx, gy - 5.0 * s, rw, 30.0 * s, Act::Select(GUIDE.into()));
-        self.side_content.set(by + 204.0 * s);
+
+        // the version, and what to do about a newer one
+        let vy = gy + 34.0 * s;
+        g.text(&format!("Version {}", update::VERSION), &small, dim, 24.0 * s, vy + 3.0 * s);
+        let (text, act) = match (&v.update.ready, v.update.checking, v.update.installing) {
+            (_, _, true) => ("Updating…".into(), None),
+            (Some(new), ..) => (format!("Update to v{new}"), Some(Act::UpdateNow)),
+            (None, true, _) => ("Checking…".into(), None),
+            _ => ("Check for updates".into(), Some(Act::CheckUpdate)),
+        };
+        let bw = g.width(&text, &small) + 20.0 * s;
+        let bx = rx + rw - 10.0 * s - bw;
+        let new = v.update.ready.is_some();
+        g.round(if new { rgb(0, 120, 212) } else { tile }, bx, vy, bw, 24.0 * s, 12.0 * s);
+        if !new { g.round_border(faint, bx, vy, bw, 24.0 * s, 12.0 * s) }
+        g.text_center(&text, &small, if new { WHITE } else { fg }, bx, vy, bw, 24.0 * s);
+        if let Some(a) = act { hit(bx, vy, bw, 24.0 * s, a) }
+        self.side_content.set(by + 236.0 * s);
         g.unshift();
         // a thin scroll indicator for a side that does not fit
         let bar = |right: f32, scroll: f32, content: f32| if content > ch + 1.0 {
@@ -360,7 +379,7 @@ extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_PAINT => win::paint(h, |g, w, ht| {
             let (devs, quiet, saved, settings) = (app().devices.borrow(), app().quiet.borrow(), app().saved.borrow(), app().settings.borrow());
-            d.draw(g, dpi(h), (w as f32, ht as f32), win::apps_light(), &View { devs: &devs, quiet: &quiet, saved: &saved, notes: &app().notes.borrow(), bluetooth_on: app().bluetooth_on.get(), settings: &settings });
+            d.draw(g, dpi(h), (w as f32, ht as f32), win::apps_light(), &View { devs: &devs, quiet: &quiet, saved: &saved, notes: &app().notes.borrow(), bluetooth_on: app().bluetooth_on.get(), settings: &settings, update: &app().update.borrow() });
         }),
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE | WM_TIMER => d.redraw(),

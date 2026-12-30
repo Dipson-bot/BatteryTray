@@ -1183,6 +1183,7 @@ class Window:
         c.create_rectangle(0, 0, sw, H, fill=side, outline="")
         sy = -self.side
         c.create_text(24, 24 + sy, text="BatteryTray", anchor="nw", fill=fg, font=self.font(18, True))
+        c.create_text(280 - 20, 40 + sy, text=f"v{VERSION}", anchor="e", fill=dim, font=self.font(10))
         c.create_text(24, 76 + sy, text="DEVICES", anchor="nw", fill=dim, font=self.font(9, True))
         y = 98 + sy
         for d in devs:

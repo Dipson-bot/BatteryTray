@@ -1,6 +1,6 @@
 [package]
 name = "BatteryTray"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 description = "Battery levels of your wireless devices, next to the taskbar clock"
 license = "MIT"

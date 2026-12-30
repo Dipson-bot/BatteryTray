@@ -132,11 +132,12 @@ fn swap(exe: &Path, new: &Path, start: impl FnOnce(&Path) -> bool) -> bool {
 fn signal_name(pid: u32) -> HSTRING { format!("Local\\BatteryTray.Updated.{pid}").into() }
 
 /// Starts the new version next to this one and waits until it says that it works. It then waits for this one to close.
-fn start_new(exe: &Path) -> bool {
+/// Asked for by hand, it opens its window, to show that it is there.
+fn start_new(exe: &Path, by_hand: bool) -> bool {
     let me = std::process::id();
     unsafe {
         let Ok(works) = CreateEventW(None, true, false, &signal_name(me)) else { return false };
-        let ok = Command::new(exe).args([crate::shortcuts::BACKGROUND, "--updated", &me.to_string()]).spawn().is_ok_and(|mut p| {
+        let ok = Command::new(exe).args(["--updated", &me.to_string()]).args((!by_hand).then_some(crate::shortcuts::BACKGROUND)).spawn().is_ok_and(|mut p| {
             let ok = WaitForMultipleObjects(&[works, HANDLE(p.as_raw_handle())], false, 60_000) == WAIT_OBJECT_0;
             if !ok { let _ = p.kill(); let _ = p.wait(); }
             ok
@@ -183,7 +184,7 @@ pub fn run(asks: Receiver<Ask>, tell: impl Fn(News)) {
             Ok(Ask::Install { by_hand }) => {
                 let Some(o) = ready.take() else { tell(News::Failed); continue };
                 // checked again: it may have waited for hours
-                if fs::read(&new).is_ok_and(|d| is_genuine(&d, &o)) && swap(&exe, &new, start_new) {
+                if fs::read(&new).is_ok_and(|d| is_genuine(&d, &o)) && swap(&exe, &new, |exe| start_new(exe, by_hand)) {
                     let _ = fs::remove_file(fails_file());
                     tell(News::Swapped { by_hand });
                     return
