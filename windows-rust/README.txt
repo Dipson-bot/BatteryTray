@@ -13,6 +13,8 @@ and a mouse on the HS6219 2.4 GHz receiver (USB 32C2:0027, "2.4G Wireless Receiv
   Hover        a device's card: level, time left, how long a full charge lasts,
                12-hour history with a 12-hour forecast, last full charge. It stays open
                while you point at it; "Hover card stays open" turns that off
+  Low battery  a notification at 15% and once more at 5%; "Low battery alert" in
+               the window or the menu turns that off
   Drag         a device left or right to reorder (remembered), or off the strip
                onto the ^ arrow to hide it in the tray
   Right-click  "Open BatteryTray"; per device: "Show on the taskbar" / "Hide in the

@@ -16,11 +16,11 @@ const GUIDE_TEXT: [(&str, &str); 6] = [
     ("What does not work", "Other 2.4 GHz USB receivers (Razer, Corsair, headset dongles and so on): each brand keeps its battery level to its own app. If the device also has Bluetooth, connect it that way. Wired devices and speakers that do not report a level have nothing to show."),
     ("A device is missing", "Switch it on, use it and wait 20 seconds. Many keyboards and mice send their level only in Bluetooth 5.0 (BLE) mode, not in 3.0 mode: pair them again under the name that says 5.0 or BLE. A PlayStation controller on Bluetooth sends its level only after a game or Steam has used it, or on the cable. Xbox and Switch controllers may know only a few steps, such as 100, 60, 25."),
     ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
-    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. The switch next to a device's name puts it on the taskbar or behind the ^ arrow. Disconnect and Connect work at once for earbuds and headsets; Bluetooth 5.0 keyboards and mice and the HS6219 mouse are switched off and on in Windows instead, which needs your permission. New versions install themselves from GitHub; to turn that off, right-click a device and choose Updates. Nothing about you or your devices is sent."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less, and a notification tells you once (again at 5%); \"Low battery alert\" turns that off. Blue: charging. Closing this window keeps BatteryTray on the taskbar; to quit, right-click a device and choose Exit. Turn on \"Start with Windows\" at the bottom left to have it every day. The switch next to a device's name puts it on the taskbar or behind the ^ arrow. Disconnect and Connect work at once for earbuds and headsets; Bluetooth 5.0 keyboards and mice and the HS6219 mouse are switched off and on in Windows instead, which needs your permission. New versions install themselves from GitHub; to turn that off, right-click a device and choose Updates. Nothing about you or your devices is sent."),
 ];
 
 #[derive(Clone)]
-enum Act { Select(String), Range(i32), Startup, AllInTray, CardStays, Bluetooth, OnTaskbar(String), Disconnect(String), Connect(String), CheckUpdate, UpdateNow }
+enum Act { Select(String), Range(i32), Startup, AllInTray, CardStays, Bluetooth, OnTaskbar(String), Disconnect(String), Connect(String), CheckUpdate, UpdateNow, Alert }
 
 pub struct Dashboard {
     pub hwnd: Cell<HWND>,
@@ -84,6 +84,7 @@ impl Dashboard {
             Act::Startup => shortcuts::set_startup(!shortcuts::starts_with_windows()),
             Act::AllInTray => app().all_to_tray(!app().all_in_tray()),
             Act::CardStays => app().toggle_card_stays(),
+            Act::Alert => app().toggle_alert(),
             Act::Bluetooth => app().toggle_bluetooth(),
             Act::CheckUpdate => app().ask_update(update::Ask::Check),
             Act::UpdateNow => app().update_now(),
@@ -189,12 +190,13 @@ impl Dashboard {
         }
 
         // settings at the bottom of the sidebar
-        let by = (ch - 236.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
+        let by = (ch - 266.0 * s).max(y + 14.0 * s); // below the devices: with many of them the sidebar scrolls
         g.text("SETTINGS", &caps, dim, 24.0 * s, by);
         let toggles = [
             ("Start with Windows", shortcuts::starts_with_windows(), Act::Startup),
             ("All devices in the tray (^)", !v.devs.is_empty() && v.devs.iter().all(|d| v.settings.in_tray(&d.key)), Act::AllInTray),
             ("Hover card stays open", v.settings.card_stays, Act::CardStays),
+            ("Low battery alert", v.settings.alert, Act::Alert),
             ("Bluetooth", v.bluetooth_on, Act::Bluetooth),
         ];
         for (i, (label, on, act)) in toggles.into_iter().enumerate() {
@@ -204,7 +206,7 @@ impl Dashboard {
             hit(x, y - 4.0 * s, 230.0 * s, 28.0 * s, act);
         }
 
-        let gy = by + 150.0 * s;
+        let gy = by + 180.0 * s;
         if guide { g.round(tile, rx, gy - 5.0 * s, rw, 30.0 * s, 8.0 * s) }
         g.text_center("\u{E897}", &icons, dim, 24.0 * s, gy, 36.0 * s, 20.0 * s);
         g.text("Quick guide", &body, fg, 70.0 * s, gy + s);
@@ -226,7 +228,7 @@ impl Dashboard {
         if !new { g.round_border(faint, bx, vy, bw, 24.0 * s, 12.0 * s) }
         g.text_center(&text, &small, if new { WHITE } else { fg }, bx, vy, bw, 24.0 * s);
         if let Some(a) = act { hit(bx, vy, bw, 24.0 * s, a) }
-        self.side_content.set(by + 236.0 * s);
+        self.side_content.set(by + 266.0 * s);
         g.unshift();
         // a thin scroll indicator for a side that does not fit
         let bar = |right: f32, scroll: f32, content: f32| if content > ch + 1.0 {

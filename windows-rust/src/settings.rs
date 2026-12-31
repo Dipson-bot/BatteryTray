@@ -4,17 +4,18 @@
 //!   newtray=0|1          new devices start in the notification area too
 //!   cardstays=0|1        the hover card stays open while the cursor is on it
 //!   update=0|1           installs new versions by itself
+//!   alert=0|1            a notification when a battery is low
 //! (versions 1.1-1.2 wrote "mode=tray" for "every device in the notification area"; read as such.)
 use std::{fs, path::PathBuf};
 
 pub fn dir() -> PathBuf { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("BatteryTray") }
 
 #[derive(Default)]
-pub struct Settings { pub order: Vec<String>, pub tray: Vec<String>, pub new_to_tray: bool, pub card_stays: bool, pub update: bool, legacy_all_tray: bool }
+pub struct Settings { pub order: Vec<String>, pub tray: Vec<String>, pub new_to_tray: bool, pub card_stays: bool, pub update: bool, pub alert: bool, legacy_all_tray: bool }
 
 impl Settings {
     pub fn load() -> Settings {
-        let mut s = Settings { card_stays: true, update: true, ..Default::default() };
+        let mut s = Settings { card_stays: true, update: true, alert: true, ..Default::default() };
         for (k, v) in fs::read_to_string(dir().join("settings.txt")).unwrap_or_default().lines().filter_map(|l| l.split_once('=')) {
             let list = || v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
             match k {
@@ -23,6 +24,7 @@ impl Settings {
                 "newtray" => s.new_to_tray = v.trim() == "1",
                 "cardstays" => s.card_stays = v.trim() != "0",
                 "update" => s.update = v.trim() != "0",
+                "alert" => s.alert = v.trim() != "0",
                 "mode" if v.trim() == "tray" => (s.new_to_tray, s.legacy_all_tray) = (true, true),
                 _ => {}
             }
@@ -32,7 +34,7 @@ impl Settings {
 
     pub fn save(&self) {
         let _ = fs::create_dir_all(dir());
-        let _ = fs::write(dir().join("settings.txt"), format!("order={}\r\ntray={}\r\nnewtray={}\r\ncardstays={}\r\nupdate={}\r\n", self.order.join(","), self.tray.join(","), self.new_to_tray as i32, self.card_stays as i32, self.update as i32));
+        let _ = fs::write(dir().join("settings.txt"), format!("order={}\r\ntray={}\r\nnewtray={}\r\ncardstays={}\r\nupdate={}\r\nalert={}\r\n", self.order.join(","), self.tray.join(","), self.new_to_tray as i32, self.card_stays as i32, self.update as i32, self.alert as i32));
     }
 
     pub fn in_tray(&self, key: &str) -> bool { self.tray.iter().any(|k| k == key) }

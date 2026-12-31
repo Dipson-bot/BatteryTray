@@ -712,10 +712,7 @@ class Updater:
         self.text = text
         self.app.icon.update_menu()
         if notify and text:
-            try:
-                self.app.icon.notify(text, "BatteryTray")
-            except Exception:  # not every desktop has notifications; the menu says it too
-                pass
+            self.app.notify(text, "BatteryTray")
 
     def loop(self):
         for f in (ME + ".old", self.new):  # left by the last update
@@ -753,8 +750,24 @@ class Updater:
         return items + [pystray.MenuItem(f"Version {VERSION}", None, enabled=False), pystray.Menu.SEPARATOR]
 
 
+def needs_charge(state, pct, charging):
+    """Whether to say now that this battery is low: once at 15% and once at 5%, and again only after a charge.
+    Only when read twice in a row: some devices report a wrong level right after connecting.
+    state = [the level of the last alert, whether the reading before this one was due too]."""
+    if charging or pct > LOW + 10:
+        state[0] = 101
+    level = 5 if pct <= 5 else LOW
+    due, before = not charging and pct <= level < state[0], state[1]
+    state[1] = due and not before
+    if due and before:
+        state[0] = level
+    return due and before
+
+
 class App:
     def __init__(self):
+        self.low = {}  # for needs_charge()
+        self.alert_off = os.path.join(DATA_DIR, "alert-off")
         self.devices = {}
         self.updater = Updater(self)
         self.note = ""
@@ -845,15 +858,36 @@ class App:
             items += [pystray.MenuItem(self.note, None, enabled=False), pystray.Menu.SEPARATOR]
         items.insert(0, pystray.MenuItem("Open BatteryTray", lambda: open_window(), default=True))
         items.insert(1, pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("Low battery alert", lambda: self.toggle_alert(), checked=lambda _: not os.path.exists(self.alert_off)))
         items += self.updater.menu_items()
         items.append(pystray.MenuItem("Quick guide", lambda: open_window("--guide")))
         items.append(pystray.MenuItem("Refresh", lambda: threading.Thread(target=self.refresh, daemon=True).start()))
         items.append(pystray.MenuItem("Quit", lambda icon: icon.stop()))
         return items
 
+    def notify(self, text, title):
+        try:
+            self.icon.notify(text, title)
+        except Exception:  # not every desktop has notifications; the menu says it too
+            pass
+
+    def alert(self):
+        """Tells which batteries have just become low."""
+        due = [d for d in self.ordered() if not d.asleep and needs_charge(self.low.setdefault(d.key, [101, False]), d.pct, d.charging)]
+        if due and not os.path.exists(self.alert_off):
+            self.notify("\n".join(f"{d.name}: {d.pct}%" + (f", {d.estimates()[0][0]} left" if d.hist.learned() else "") for d in due), "Low battery")
+
+    def toggle_alert(self):
+        if os.path.exists(self.alert_off):
+            os.remove(self.alert_off)
+        else:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            open(self.alert_off, "w").close()
+
     def refresh(self):
         self.poll()
         if self.icon:
+            self.alert()
             self.icon.icon = self.image()
             self.icon.title = " · ".join(f"{d.name} {d.pct}%" for d in self.ordered())[:120] or "BatteryTray"
             self.icon.update_menu()
@@ -891,7 +925,7 @@ GUIDE_TEXT = [
      + ("For the 2.4 GHz receiver, allow Input Monitoring for Python in System Settings, Privacy & Security, then choose Refresh in the menu." if MAC else
         "For the 2.4 GHz receiver, unplug it and plug it in again once after installing.")),
     ("How time left is learned", "It says \"Learning…\" until the battery has dropped during at least 30 minutes of use, and \"roughly\" until half of the battery has been measured. Use the device from full to nearly empty once for good numbers. The percentage comes from the device itself, and many only report steps such as 100, 80, 60."),
-    ("Good to know", "Grey number: asleep. Red: 15% or less. Blue: charging. Closing this window keeps BatteryTray running, and it starts by itself when you sign in. New versions install themselves from GitHub; untick \"Update by itself\" in the menu to turn that off. Nothing about you or your devices is sent."),
+    ("Good to know", "Grey number: asleep. Red: 15% or less, and a notification tells you once (again at 5%); untick \"Low battery alert\" in the menu to turn that off. Blue: charging. Closing this window keeps BatteryTray running, and it starts by itself when you sign in. New versions install themselves from GitHub; untick \"Update by itself\" in the menu to turn that off. Nothing about you or your devices is sent."),
 ]
 
 
@@ -1219,6 +1253,12 @@ class Window:
 # ---- self-test -------------------------------------------------------------------------------------------
 
 def self_test():
+    low = [101, False]
+    told = lambda charging, *levels: [needs_charge(low, p, charging) for p in levels]
+    assert told(False, 40, 5, 40, 16, 15, 15, 14, 16, 12, 12) == [False] * 5 + [True] + [False] * 4
+    assert told(False, 5, 5, 4, 0) == [False, True, False, False]
+    assert told(True, 4, 10) == [False, False]
+    assert told(False, 10, 10, 90, 3, 3) == [False, True, False, False, True]  # after a charge, and straight to 5%
     assert parse(bytes.fromhex("0E20031314070E405080" + "00" * 22)) == (80, True, False)  # captured 2026-11-27
     assert parse(bytes.fromhex("0E2000000000000064" + "0C" + "00" * 22)) == (100, False, False)
     now = datetime.now(timezone.utc)

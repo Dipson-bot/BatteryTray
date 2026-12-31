@@ -10,7 +10,8 @@ pub const CALLBACK: u32 = WM_APP + 77;
 struct Icon { key: String, id: u32, guid: Option<GUID> } // no guid: Windows refused it, the id is used
 
 #[derive(Default)]
-pub struct Tray { shown: RefCell<Vec<Icon>> }
+pub struct Tray { shown: RefCell<Vec<Icon>>, low: RefCell<String> } // low: the device of the alert
+const ALERT: Icon = Icon { key: String::new(), id: 0xFFFF, guid: None }; // above every id()
 
 fn md5(s: &str) -> [u8; 16] {
     let mut h = [0; 16];
@@ -72,11 +73,47 @@ impl Tray {
         }
     }
 
+    /// A Windows notification needs an icon: this one is there only as long as its notification.
+    pub fn alert(&self, key: &str, text: &str) {
+        self.end_alert();
+        *self.low.borrow_mut() = key.into();
+        let mut n = data(&ALERT);
+        n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        n.uCallbackMessage = CALLBACK;
+        n.hIcon = unsafe { LoadIconW(win::instance(), PCWSTR(1 as _)) }.unwrap_or_default();
+        n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        n.dwInfoFlags = NIIF_WARNING;
+        let put = |to: &mut [u16], s: &str| { let s: Vec<u16> = s.encode_utf16().take(to.len() - 1).collect(); to[..s.len()].copy_from_slice(&s) };
+        put(&mut n.szTip, "BatteryTray: low battery");
+        put(&mut n.szInfoTitle, "Low battery");
+        put(&mut n.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &n);
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
+            n.uFlags = NIF_INFO;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+        }
+    }
+    pub fn end_alert(&self) { unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &data(&ALERT)); } }
+
     /// Explorer restarted: its notification area is empty again.
     pub fn forget(&self) { self.shown.borrow_mut().clear() }
 
     pub fn message(&self, l: LPARAM) {
         let (event, id) = (l.0 as u32 & 0xFFFF, (l.0 >> 16) as u32 & 0xFFFF);
+        if id == ALERT.id {
+            match event {
+                NIN_BALLOONUSERCLICK | NIN_SELECT | NIN_KEYSELECT => {
+                    self.end_alert();
+                    let key = self.low.borrow().clone();
+                    app().open_window(Some(&key))
+                }
+                NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => self.end_alert(),
+                WM_CONTEXTMENU => app().menu(),
+                _ => {}
+            }
+            return
+        }
         let Ok(shown) = self.shown.try_borrow() else { return }; // Windows can call in while the icons are being updated
         let Some((key, ident)) = shown.iter().find(|i| i.id == id).map(|i| (i.key.clone(), NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,

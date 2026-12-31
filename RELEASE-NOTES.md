@@ -1,9 +1,9 @@
-# 2.2.1
+# 2.3.0
 
-- The version number is now visible in the window. On Windows it is at the bottom left, with a button to check for updates or to install a new version.
-- After you install an update by hand on Windows, the new version opens its window, so you can see that it worked.
+- New: a low battery alert on Windows, macOS and Linux. A notification tells you when a device in use falls to 15%, and once more at 5%, with the time left once that is known. After a charge it can tell you again. On Windows, click the notification to open the device.
+- "Low battery alert" turns it off: in the window or the menu on Windows, in the menu on macOS and Linux.
 
-Version 2.2.0 gets this update by itself. From an older version, install it by hand once:
+Versions 2.2.0 and newer get this update by themselves. From an older version, install it by hand once:
 
 **Updating on Windows:** right-click a device on the taskbar and choose Exit, replace the files in your BatteryTray folder with the new ones, and start BatteryTray.exe. Your history and settings are kept.
 

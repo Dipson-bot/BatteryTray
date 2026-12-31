@@ -14,6 +14,8 @@ less, blue = charging). Click it for every device:
   - how long a full charge lasts
   - the last measured full charge
   - Quick guide, Refresh, Quit
+A notification tells you when a device in use falls to 15%, and once more at 5%; untick
+"Low battery alert" in the menu to turn that off.
 It learns from use: how many hours each part of the battery lasts, averaged over all
 discharges (90 days of history per device). Until half of the battery has been measured
 the time left says "roughly"; one use from full to nearly empty gives good numbers.

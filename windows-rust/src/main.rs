@@ -52,6 +52,7 @@ pub struct App {
     card: card::Card,
     dash: dashboard::Dashboard,
     tray: tray::Tray,
+    low: RefCell<HashMap<String, (i32, bool)>>, // for needs_charge()
     update: RefCell<Update>,
 }
 
@@ -117,7 +118,7 @@ fn start(host: HWND, settings: settings::Settings) {
     }
     APP.set(Some(Box::leak(Box::new(App {
         host, tx, settings: settings.into(), devices: Default::default(), quiet: Default::default(), saved: Default::default(), notes: Default::default(), bluetooth_on: true.into(), last_poll: history::now().into(), menu_open: Default::default(),
-        strip: Default::default(), card: Default::default(), dash: Default::default(), tray: Default::default(), update: updating.into(),
+        strip: Default::default(), card: Default::default(), dash: Default::default(), tray: Default::default(), low: Default::default(), update: updating.into(),
     }))));
 }
 
@@ -162,6 +163,19 @@ fn reader(rx: Receiver<Cmd>, post: impl Fn(Msg)) {
         post(levels());
         next = Instant::now() + POLL;
     }
+}
+
+/// Whether to say now that this battery is low: once at 15% and once at 5%, and again only after a charge.
+/// Only when read twice in a row: some devices report a wrong level right after connecting.
+/// told = the level of the last alert; before = the reading before this one was due too.
+fn needs_charge((told, before): &mut (i32, bool), pct: i32, charging: bool) -> bool {
+    if charging || pct > card::LOW + 10 { *told = i32::MAX }
+    let level = if pct <= 5 { 5 } else { card::LOW };
+    let due = !charging && pct <= level && level < *told;
+    let tell = due && *before;
+    *before = due && !tell;
+    if tell { *told = level }
+    tell
 }
 
 impl App {
@@ -373,6 +387,24 @@ impl App {
         self.dash.redraw();
     }
 
+    pub fn toggle_alert(&self) {
+        let mut s = self.settings.borrow_mut();
+        s.alert = !s.alert;
+        s.save();
+        drop(s);
+        self.dash.redraw();
+    }
+
+    /// Tells which batteries have just become low.
+    fn alert(&self) {
+        let (devs, mut low) = (self.devices.borrow(), self.low.borrow_mut());
+        let due: Vec<_> = devs.iter().filter(|d| !d.asleep && needs_charge(low.entry(d.key.clone()).or_insert((i32::MAX, false)), d.pct, d.charging)).collect();
+        if !devs.iter().any(|d| d.pct <= card::LOW && !d.charging) { self.tray.end_alert() }
+        if due.is_empty() || !self.settings.borrow().alert { return }
+        let line = |d: &&Device| { let ((left, _), _) = card::estimates(d); format!("{}: {}%{}", d.name, d.pct, if d.hist.learned().is_some() { format!(", {left} left") } else { String::new() }) };
+        self.tray.alert(&due[0].key, &due.iter().map(line).collect::<Vec<_>>().join("\n"));
+    }
+
     fn ask_update(&self, a: update::Ask) { if let Some(tx) = &self.update.borrow().tx { let _ = tx.send(a); } }
 
     fn update_news(&self, n: update::News) {
@@ -408,7 +440,7 @@ impl App {
     }
 
     fn menu(&self) {
-        enum Do { Open(Option<String>), Tray(String, bool), Disconnect(String), Connect(String), AllInTray, CardStays, Startup, Refresh, Update, CheckUpdate, AutoUpdate, Exit }
+        enum Do { Open(Option<String>), Tray(String, bool), Disconnect(String), Connect(String), AllInTray, CardStays, Alert, Startup, Refresh, Update, CheckUpdate, AutoUpdate, Exit }
         let mut acts: Vec<Do> = vec![];
         self.card.hide();
         unsafe {
@@ -444,6 +476,7 @@ impl App {
             line(m);
             add(m, "All devices in the tray (^)", check(self.all_in_tray()), Some(Do::AllInTray));
             add(m, "Hover card stays open", check(self.settings.borrow().card_stays), Some(Do::CardStays));
+            add(m, "Low battery alert", check(self.settings.borrow().alert), Some(Do::Alert));
             add(m, "Start with Windows", check(shortcuts::starts_with_windows()), Some(Do::Startup));
             if any { add(m, "Tip: drag a device along the strip to reorder it, or onto the ^ to hide it", MF_STRING, None) }
             add(m, "Quick guide", MF_STRING, Some(Do::Open(Some(dashboard::GUIDE.into()))));
@@ -471,6 +504,7 @@ impl App {
                 Do::Disconnect(k) => self.disconnect(&k),
                 Do::Connect(k) => self.connect(&k),
                 Do::CardStays => self.toggle_card_stays(),
+                Do::Alert => self.toggle_alert(),
                 Do::AllInTray => self.all_to_tray(!self.all_in_tray()),
                 Do::Startup => { shortcuts::set_startup(!shortcuts::starts_with_windows()); self.dash.redraw() }
                 Do::Refresh => { let _ = self.tx.send(Cmd::Refresh); }
@@ -493,9 +527,12 @@ extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(a) = APP.get() else { return unsafe { DefWindowProcW(h, m, w, l) } };
     match m {
         READINGS => {
-            a.receive(*unsafe { Box::from_raw(l.0 as *mut Msg) }, true);
+            let m = *unsafe { Box::from_raw(l.0 as *mut Msg) };
+            let levels = matches!(m, Msg::Levels(..));
+            a.receive(m, true);
             a.want_specs();
             a.show();
+            if levels { a.alert() }
         }
         OPEN => a.open_window(None),
         UPDATE => a.update_news(*unsafe { Box::from_raw(l.0 as *mut update::News) }),
@@ -506,6 +543,7 @@ extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_DESTROY => {
             a.strip.remove();
             a.tray.show(&[]);
+            a.tray.end_alert();
             unsafe { PostQuitMessage(0) }
         }
         _ if m == unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } => { a.tray.forget(); a.show() }
@@ -581,6 +619,14 @@ fn snapshot(dir: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_low_battery_is_told_once() {
+        let mut s = (i32::MAX, false);
+        let mut told = |levels: &[i32], charging| levels.iter().map(|p| needs_charge(&mut s, *p, charging)).collect::<Vec<_>>();
+        assert_eq!(told(&[40, 5, 40, 16, 15, 15, 14, 16, 12, 12], false), [false, false, false, false, false, true, false, false, false, false]);
+        assert_eq!(told(&[5, 5, 4, 0], false), [false, true, false, false]);
+        assert_eq!(told(&[4, 10], true), [false, false]);
+        assert_eq!(told(&[10, 10, 90, 3, 3], false), [false, true, false, false, true]); // after a charge, and straight to 5%
+    }
     #[test] fn a_sleeping_logitech_mouse_stays() {
         start(HWND::default(), settings::Settings::load());
         let mouse = || Bt { address: String::new(), name: "Test Mouse 7".into(), pct: 70, hands_free: false, via: "2.4 GHz", charging: false, kind: Some(Kind::Mouse), can_disconnect: false };
